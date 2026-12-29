@@ -84,7 +84,7 @@ pub fn build(app: &adw::Application, backend: Backend, events: async_channel::Re
     let ui = Ui::new(app, backend);
     ui.window.present();
     ui.load_history();
-    ui.load_scheduled_starts();
+    ui.refresh_schedule();
     // The Browse page is built with the rest of the window, but it can only
     // start queuing downloads once there is a `Ui` to queue them through.
     #[cfg(feature = "webview")]
@@ -214,8 +214,7 @@ pub struct Ui {
     torrent_error: RefCell<Option<String>>,
     /// True while the Settings page holds unapplied edits.
     settings_dirty: std::cell::Cell<bool>,
-    /// Last decision of the schedule, so it acts only on a change.
-    schedule_allowing: std::cell::Cell<Option<bool>>,
+    schedule_refreshing: std::cell::Cell<bool>,
     /// Whether anything has run since the last time the queue was empty.
     queue_was_busy: std::cell::Cell<bool>,
     /// Extractions waiting on a password, so a retry can reuse the job.
@@ -495,7 +494,7 @@ impl Ui {
             settings_page,
             torrent_error: RefCell::new(None),
             settings_dirty: std::cell::Cell::new(false),
-            schedule_allowing: std::cell::Cell::new(None),
+            schedule_refreshing: std::cell::Cell::new(false),
             queue_was_busy: std::cell::Cell::new(false),
             pending_archives: RefCell::new(std::collections::HashMap::new()),
             scheduled_starts: RefCell::new(std::collections::HashMap::new()),
@@ -598,61 +597,33 @@ impl Ui {
             let Some(ui) = weak.upgrade() else {
                 return glib::ControlFlow::Break;
             };
-            ui.enforce_schedule();
-            ui.release_due_downloads();
+            ui.refresh_schedule();
             ui.check_queue_drained();
             glib::ControlFlow::Continue
         });
     }
 
-    /// Pause or resume everything according to the daily window.
-    fn enforce_schedule(self: &Rc<Self>) {
-        let settings = self.backend.settings();
-        if !settings.schedule.enabled {
+    fn refresh_schedule(self: &Rc<Self>) {
+        if self.schedule_refreshing.replace(true) {
             return;
         }
-
-        let now = glib::DateTime::now_local()
-            .map(|now| (now.hour() * 60 + now.minute()) as u32)
-            .unwrap_or(0);
-        let allowed = settings.schedule.allows(now);
-
-        // Only act on a change, or every tick would re-issue pauseAll.
-        if self.schedule_allowing.replace(Some(allowed)) == Some(allowed) {
-            return;
-        }
-
-        let backend = self.backend.clone();
         let weak = Rc::downgrade(self);
-        let still_scheduled: Vec<String> = self.scheduled_starts.borrow().keys().cloned().collect();
+        let backend = self.backend.clone();
         glib::spawn_future_local(async move {
-            let client = backend.aria2.clone();
+            let engine = backend.clone();
             let result = backend
-                .offload(async move {
-                    if allowed {
-                        client.unpause_all().await?;
-                        // unpauseAll is indiscriminate, so anything waiting
-                        // for its own start time goes straight back to
-                        // paused rather than jumping the queue.
-                        for gid in &still_scheduled {
-                            if let Err(error) = client.pause(gid).await {
-                                log::info!("could not re-pause {gid}: {error:#}");
-                            }
-                        }
-                        Ok(())
-                    } else {
-                        client.pause_all().await
-                    }
-                })
+                .offload(async move { engine.reconcile_schedule().await })
                 .await;
             let Some(ui) = weak.upgrade() else { return };
+            ui.schedule_refreshing.set(false);
             match result {
-                Ok(()) => ui.toast(if allowed {
-                    "Scheduled window opened — downloads resumed"
-                } else {
-                    "Outside the scheduled window — downloads paused"
-                }),
-                Err(error) => log::warn!("could not apply the schedule: {error:#}"),
+                Ok(rows) => {
+                    *ui.scheduled_starts.borrow_mut() = rows
+                        .into_iter()
+                        .map(|(gid, _, start_at)| (gid, start_at))
+                        .collect();
+                }
+                Err(error) => log::debug!("could not refresh download schedule: {error:#}"),
             }
         });
     }
@@ -1252,269 +1223,49 @@ impl Ui {
         }
     }
 
-    /// Queue a download without its own toast, for bulk adds.
-    ///
-    /// Honours the configured engine like any other download, but skips the
-    /// checksum lookup: a bulk add is typically a directory's worth of files
-    /// from one host, and probing for each of them separately would mean
-    /// hundreds of requests for the same handful of sums files.
+    /// Send bulk-added files through the same queue without per-file notices.
     pub fn enqueue_quiet(self: &Rc<Self>, request: DownloadRequest) {
-        if let Err(error) = request.validate() {
-            log::warn!("skipping {}: {error:#}", request.url);
-            return;
-        }
-
-        // Only a plain download has a fast path worth taking. Every other kind
-        // has an engine of its own, and handing a stream or a gallery page to
-        // aria2 fetches the page rather than what is on it.
-        if request.inferred_kind() != JobKind::Download {
+        if request.inferred_kind() == JobKind::Download {
+            self.submit_download(request, false);
+        } else {
             self.enqueue(request);
-            return;
         }
-
-        if self.backend.settings().download.engine == crate::settings::HttpEngine::Wget {
-            let backend = self.backend.clone();
-            let settings = backend.settings();
-            let url = request.url.clone();
-            if let Err(error) = backend.wget.clone().start(
-                request,
-                settings,
-                backend.proxies.clone(),
-                backend.wget_events.clone(),
-            ) {
-                log::warn!("could not queue {url}: {error:#}");
-            }
-            return;
-        }
-
-        // A bulk add with "start later" is added paused like any other, and
-        // needs the same bookkeeping or nothing ever starts it.
-        let start_at = request
-            .start_at
-            .filter(|start_at| *start_at > crate::settings::now_unix());
-        let name = request.display_name();
-        let weak = Rc::downgrade(self);
-        let backend = self.backend.clone();
-        glib::spawn_future_local(async move {
-            let client = backend.aria2.clone();
-            match backend
-                .offload(async move { client.add_uri(&request).await })
-                .await
-            {
-                Ok(gid) => {
-                    if let Some(start_at) = start_at
-                        && let Some(ui) = weak.upgrade()
-                    {
-                        ui.remember_scheduled_start(gid, name, start_at);
-                    }
-                }
-                Err(error) => log::warn!("could not queue a bulk-added file: {error:#}"),
-            }
-        });
     }
 
     fn add_download(self: &Rc<Self>, request: DownloadRequest) {
-        // Nearly every project that publishes a file publishes its digest
-        // beside it, and nobody goes and checks. Look before queueing, so
-        // verification costs the user nothing.
-        if self.backend.wants_checksum_lookup(&request) {
-            let weak = Rc::downgrade(self);
-            let backend = self.backend.clone();
-            glib::spawn_future_local(async move {
-                let mut request = request;
-                let url = request.url.clone();
-                let filename = request
-                    .sanitized_filename()
-                    .or_else(|| crate::types::name_from_url(&url))
-                    .unwrap_or_default();
-
-                // The same lookup the browser socket makes, so the setting
-                // means one thing. A failed lookup is not a failed download:
-                // it only means this one will not be verified.
-                let probe = {
-                    let backend = backend.clone();
-                    let filename = filename.clone();
-                    async move { Ok(backend.discover_checksum(&url, &filename).await) }
-                };
-                let found = backend.offload(probe).await.unwrap_or_else(|error| {
-                    log::debug!("no checksum lookup: {error:#}");
-                    None
-                });
-
-                let Some(ui) = weak.upgrade() else { return };
-                if let Some((checksum, source)) = found {
-                    log::info!("verifying {filename} against {source}");
-                    ui.toast(&format!("Found a {} for {filename}", checksum.label()));
-                    request.checksum = Some(checksum.aria2_value());
-                }
-                ui.dispatch_download(request);
-            });
-            return;
-        }
-        self.dispatch_download(request);
+        self.submit_download(request, true);
     }
 
-    /// Hand a download to whichever engine is configured.
-    fn dispatch_download(self: &Rc<Self>, request: DownloadRequest) {
-        // The configured engine decides who fetches it.
-        if self.backend.settings().download.engine == crate::settings::HttpEngine::Wget {
-            return self.add_wget_download(request);
-        }
-
+    fn submit_download(self: &Rc<Self>, request: DownloadRequest, announce: bool) {
         let name = request.display_name();
-        let weak = Rc::downgrade(self);
         let backend = self.backend.clone();
-        // Only meaningful if it is still ahead of us: a time in the past
-        // would leave the download paused forever.
-        let start_at = request
-            .start_at
-            .filter(|start_at| *start_at > crate::settings::now_unix());
-
+        let weak = Rc::downgrade(self);
         glib::spawn_future_local(async move {
-            let client = backend.aria2.clone();
-            let result = backend
-                .offload(async move { client.add_uri(&request).await })
+            let engine = backend.clone();
+            let outcome = backend
+                .offload(async move { engine.queue_download(request, announce).await })
                 .await;
             let Some(ui) = weak.upgrade() else { return };
-            match result {
-                Ok(gid) => {
-                    log::info!("queued '{name}' as gid {gid}");
-                    let message = match start_at {
-                        Some(start_at) => {
-                            ui.remember_scheduled_start(gid, name.clone(), start_at);
-                            format!(
-                                "{name} will start at {}",
-                                crate::settings::format_local_hhmm(local_minute_of(start_at))
-                            )
-                        }
-                        None => format!("Added {name}"),
-                    };
-                    ui.announce_started(&message);
-                }
-                Err(error) => ui.toast(&format!("Could not add {name}: {error:#}")),
-            }
-        });
-    }
-
-    /// Record that a download is waiting for its own start time.
-    ///
-    /// Written to the database as well as held in memory: aria2's session file
-    /// brings the paused download back after a restart, and this brings back
-    /// the reason it is paused.
-    fn remember_scheduled_start(self: &Rc<Self>, gid: String, name: String, start_at: i64) {
-        self.scheduled_starts
-            .borrow_mut()
-            .insert(gid.clone(), start_at);
-        let backend = self.backend.clone();
-        backend.clone().spawn(async move {
-            if let Err(error) = backend.db.schedule_start(gid, name, start_at).await {
-                log::warn!("could not record a scheduled start: {error:#}");
-            }
-        });
-    }
-
-    /// Load scheduled starts left over from a previous run.
-    fn load_scheduled_starts(self: &Rc<Self>) {
-        let weak = Rc::downgrade(self);
-        let backend = self.backend.clone();
-        glib::spawn_future_local(async move {
-            let db = backend.db.clone();
-            let rows = backend
-                .offload(async move { db.scheduled_starts().await })
-                .await;
-            let Some(ui) = weak.upgrade() else { return };
-            match rows {
-                Ok(rows) => {
-                    let mut held = ui.scheduled_starts.borrow_mut();
-                    for (gid, _, start_at) in rows {
-                        held.insert(gid, start_at);
+            match outcome {
+                Ok(_) => {
+                    if announce {
+                        ui.announce_started(&format!("Added {name}"));
                     }
+                    ui.refresh_schedule();
                 }
-                Err(error) => log::warn!("could not read scheduled starts: {error:#}"),
+                Err(error) if announce => ui.toast(&format!("Could not add {name}: {error:#}")),
+                Err(error) => log::warn!("could not queue {name}: {error:#}"),
             }
         });
     }
 
-    /// The local minute this download is waiting to start at, if it is.
-    pub fn scheduled_minute_for(self: &Rc<Self>, gid: &str) -> Option<u32> {
+    pub fn scheduled_minute_for(&self, gid: &str) -> Option<u32> {
         self.scheduled_starts
             .borrow()
             .get(gid)
             .copied()
+            .filter(|at| *at > crate::settings::now_unix())
             .map(local_minute_of)
-    }
-
-    /// Unpause any download whose start time has arrived.
-    ///
-    /// The database is the source of truth rather than the in-memory map,
-    /// because a scheduled download can also arrive over the IPC socket from
-    /// the browser extension, which never touches this window's state. The
-    /// map is refreshed from the same query and exists only so a row can show
-    /// its start time without a database round trip per repaint.
-    fn release_due_downloads(self: &Rc<Self>) {
-        let weak = Rc::downgrade(self);
-        let backend = self.backend.clone();
-        glib::spawn_future_local(async move {
-            let db = backend.db.clone();
-            let rows = match backend
-                .offload(async move { db.scheduled_starts().await })
-                .await
-            {
-                Ok(rows) => rows,
-                Err(error) => {
-                    log::warn!("could not read scheduled starts: {error:#}");
-                    return;
-                }
-            };
-            let Some(ui) = weak.upgrade() else { return };
-
-            let now = crate::settings::now_unix();
-            let (due, pending): (Vec<_>, Vec<_>) =
-                rows.into_iter().partition(|(_, _, at)| *at <= now);
-
-            {
-                let mut held = ui.scheduled_starts.borrow_mut();
-                held.clear();
-                for (gid, _, start_at) in &pending {
-                    held.insert(gid.clone(), *start_at);
-                }
-            }
-
-            if due.is_empty() {
-                return;
-            }
-            let gids: Vec<String> = due.iter().map(|(gid, _, _)| gid.clone()).collect();
-            let client = backend.aria2.clone();
-            let db = backend.db.clone();
-            let result = backend
-                .offload(async move {
-                    // Only a download that was actually released is forgotten.
-                    // If aria2 is down or mid-restart at the due minute, the
-                    // row stays scheduled and the next tick tries again,
-                    // instead of leaving it paused with no reason shown.
-                    let mut released = Vec::with_capacity(gids.len());
-                    for gid in gids {
-                        match client.unpause(&gid).await {
-                            Ok(()) => released.push(gid),
-                            // The user already resumed or removed it by hand.
-                            Err(error) if is_gone_or_not_paused(&error) => released.push(gid),
-                            Err(error) => {
-                                log::info!("could not start {gid} on schedule: {error:#}");
-                            }
-                        }
-                    }
-                    let count = released.len();
-                    db.unschedule_starts(released).await?;
-                    Ok(count)
-                })
-                .await;
-            match result {
-                Ok(0) => {}
-                Ok(1) => ui.toast(&format!("{} has started", due[0].1)),
-                Ok(count) => ui.toast(&format!("{count} scheduled downloads have started")),
-                Err(error) => log::warn!("could not clear scheduled starts: {error:#}"),
-            }
-        });
     }
 
     /// Hand a watch page to yt-dlp with default options.
@@ -1569,23 +1320,6 @@ impl Ui {
                 Err(error) => ui.toast(&format!("Could not start the extraction: {error:#}")),
             }
         });
-    }
-
-    /// Hand a plain download to Wget2 instead of aria2.
-    fn add_wget_download(self: &Rc<Self>, request: DownloadRequest) {
-        let name = request.display_name();
-        let backend = self.backend.clone();
-        let settings = backend.settings();
-        let outcome = backend.wget.clone().start(
-            request,
-            settings,
-            backend.proxies.clone(),
-            backend.wget_events.clone(),
-        );
-        match outcome {
-            Ok(_) => self.announce_started(&format!("Added {name}")),
-            Err(error) => self.toast(&format!("Could not add {name}: {error:#}")),
-        }
     }
 
     pub fn add_magnet(self: &Rc<Self>, magnet: String) {
@@ -2955,13 +2689,6 @@ pub struct PageSummary {
     /// paused queue finished.
     pub pending: usize,
     pub speed: u64,
-}
-
-/// Whether an `unpause` failure means the download is no longer ours to
-/// start: already running, already gone, or never paused in the first place.
-fn is_gone_or_not_paused(error: &anyhow::Error) -> bool {
-    let text = format!("{error:#}").to_ascii_lowercase();
-    text.contains("not found") || text.contains("not paused") || text.contains("cannot be unpaused")
 }
 
 #[cfg(test)]

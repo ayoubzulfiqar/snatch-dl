@@ -244,44 +244,7 @@ async fn accept_request(
             )
             .await?
             .to_string(),
-        // Honour the configured engine here too: this is the path every
-        // browser hand-off takes, so routing only the UI through the setting
-        // would leave it looking broken. The same goes for "Verify downloads":
-        // the window looked for a published digest before queueing and this
-        // path did not, so the setting was silently off for every file that
-        // arrived from the browser -- which is most of them.
-        JobKind::Download => match backend.settings().download.engine {
-            crate::settings::HttpEngine::Wget => backend
-                .wget
-                .clone()
-                .start(
-                    with_published_checksum(backend, &request).await,
-                    backend.settings(),
-                    backend.proxies.clone(),
-                    backend.wget_events.clone(),
-                )?
-                .to_string(),
-            crate::settings::HttpEngine::Aria2 => {
-                let gid = backend
-                    .aria2
-                    .add_uri(&with_published_checksum(backend, &request).await)
-                    .await?;
-                // add_uri adds a scheduled download paused. Without the
-                // matching database row nothing would ever start it, so this
-                // path has to record it exactly as the UI does.
-                if let Some(start_at) = request
-                    .start_at
-                    .filter(|start_at| *start_at > crate::settings::now_unix())
-                    && let Err(error) = backend
-                        .db
-                        .schedule_start(gid.clone(), request.display_name(), start_at)
-                        .await
-                {
-                    log::warn!("could not record a scheduled start: {error:#}");
-                }
-                gid
-            }
-        },
+        JobKind::Download => backend.queue_download(request, true).await?,
         JobKind::Magnet => {
             let engine = backend.torrents()?;
             engine.add_magnet(&request.url).await?.to_string()
@@ -347,28 +310,6 @@ async fn accept_request(
     // A closed channel just means the window went away first.
     let _ = events.send(UiEvent::Added { name, kind }).await;
     Ok(IpcResponse::accepted(id))
-}
-
-/// The request with a published digest attached, when one can be found.
-///
-/// Left exactly as it was when the setting is off, the sender supplied a
-/// checksum of its own, or nothing is published beside the file. The lookup
-/// is capped by the backend, so a server that never answers cannot hold the
-/// hand-off up for longer than the browser is prepared to wait.
-async fn with_published_checksum(backend: &Backend, request: &DownloadRequest) -> DownloadRequest {
-    let mut request = request.clone();
-    if !backend.wants_checksum_lookup(&request) {
-        return request;
-    }
-    let filename = request
-        .sanitized_filename()
-        .or_else(|| crate::types::name_from_url(&request.url))
-        .unwrap_or_default();
-    if let Some((checksum, source)) = backend.discover_checksum(&request.url, &filename).await {
-        log::info!("verifying {filename} against {source}");
-        request.checksum = Some(checksum.aria2_value());
-    }
-    request
 }
 
 /// Whether an address is a playlist, which only ffmpeg can follow.

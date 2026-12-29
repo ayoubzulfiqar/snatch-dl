@@ -221,7 +221,11 @@ impl Aria2Client {
     }
 
     /// Queue a download and return its aria2 GID.
-    pub async fn add_uri(&self, request: &DownloadRequest) -> Result<String> {
+    pub async fn add_uri(
+        &self,
+        request: &DownloadRequest,
+        scheduled_gid: Option<&str>,
+    ) -> Result<String> {
         request.validate()?;
 
         let mut options = Map::new();
@@ -322,10 +326,8 @@ impl Aria2Client {
         // A download with its own start time joins the queue paused, so it
         // holds its place and its settings without using bandwidth until the
         // scheduler unpauses it.
-        if request
-            .start_at
-            .is_some_and(|start_at| start_at > crate::settings::now_unix())
-        {
+        if let Some(gid) = scheduled_gid {
+            options.insert("gid".to_owned(), json!(gid));
             options.insert("pause".to_owned(), json!("true"));
         }
 
@@ -840,7 +842,7 @@ fn free_loopback_port() -> Result<u16> {
 
 /// Thirty-two hex characters from the kernel's pool, or from the hash
 /// seed when `/dev/urandom` cannot be read, which never happens on Linux.
-fn random_secret() -> String {
+pub(crate) fn random_secret() -> String {
     use std::io::Read;
 
     let mut bytes = [0u8; 16];

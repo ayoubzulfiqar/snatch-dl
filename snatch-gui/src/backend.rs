@@ -44,6 +44,7 @@ pub struct Backend {
     pub settings: Arc<std::sync::RwLock<crate::settings::Settings>>,
     settings_path: PathBuf,
     apply_lock: Arc<tokio::sync::Mutex<()>>,
+    admission: Arc<tokio::sync::Mutex<()>>,
     /// Handed to each new scrape so its progress reaches the UI.
     pub gallery_events: tokio::sync::mpsc::Sender<crate::gallery::GalleryEvent>,
     /// Handed to each new extraction so its progress reaches the UI.
@@ -94,6 +95,7 @@ impl Backend {
             settings,
             settings_path,
             apply_lock: Arc::new(tokio::sync::Mutex::new(())),
+            admission: Arc::new(tokio::sync::Mutex::new(())),
             gallery_events,
             video_events,
             wget_events,
@@ -274,10 +276,100 @@ impl Backend {
         .flatten()
     }
 
-    /// Whether a download should be checked against a published digest:
-    /// the setting is on and nothing supplied one already.
-    pub fn wants_checksum_lookup(&self, request: &crate::types::DownloadRequest) -> bool {
-        request.checksum.is_none() && self.settings().download.verify_downloads
+    /// Admit a plain download through the same path for the UI and native host.
+    pub async fn queue_download(
+        &self,
+        mut request: crate::types::DownloadRequest,
+        discover_checksum: bool,
+    ) -> Result<String> {
+        request.validate()?;
+        let settings = self.settings();
+        if discover_checksum && request.checksum.is_none() && settings.download.verify_downloads {
+            let name = request.display_name();
+            if let Some((checksum, source)) = self.discover_checksum(&request.url, &name).await {
+                log::info!("verifying {name} against {source}");
+                request.checksum = Some(checksum.aria2_value());
+            }
+        }
+
+        let _admission = self.admission.lock().await;
+        let now = crate::settings::now_unix();
+        let minute = local_minute();
+        let start = request.start_at.filter(|at| *at > now);
+        if settings.download.engine == crate::settings::HttpEngine::Wget {
+            if !settings.schedule.allows(minute)
+                && let Some(opening) = crate::settings::parse_hhmm(&settings.schedule.start)
+            {
+                let next = crate::settings::next_occurrence(now, minute, opening);
+                request.start_at = Some(start.map_or(next, |time| time.max(next)));
+            }
+            return self
+                .wget
+                .start(
+                    request,
+                    settings,
+                    self.proxies.clone(),
+                    self.wget_events.clone(),
+                )
+                .map(|id| id.to_string());
+        }
+
+        let hold = start.or_else(|| (!settings.schedule.allows(minute)).then_some(now));
+        let Some(start_at) = hold else {
+            return self.aria2.add_uri(&request, None).await;
+        };
+
+        // Use a known GID and persist first. If the RPC acknowledgement is
+        // lost, the scheduler can still reconcile whichever state aria2 owns.
+        let secret = crate::aria2::random_secret();
+        let gid = &secret[..16];
+        self.db
+            .schedule_start(gid.to_owned(), request.display_name(), start_at)
+            .await?;
+        self.aria2.add_uri(&request, Some(gid)).await
+    }
+
+    /// Enforce the download window and return the current scheduled starts.
+    pub async fn reconcile_schedule(&self) -> Result<Vec<(String, String, i64)>> {
+        let _admission = self.admission.lock().await;
+        let now = crate::settings::now_unix();
+        let rows = self.db.scheduled_starts().await?;
+        if !self.settings().schedule.allows(local_minute()) {
+            let downloads = self.aria2.snapshot().await?;
+            for job in downloads
+                .into_iter()
+                .filter(|job| matches!(job.status.as_str(), "active" | "waiting"))
+            {
+                if !rows.iter().any(|(gid, _, _)| gid == &job.gid) {
+                    self.db
+                        .schedule_start(job.gid.clone(), job.gid.clone(), now)
+                        .await?;
+                }
+                if let Err(error) = self.aria2.pause(&job.gid).await {
+                    log::debug!("could not pause {} for its schedule: {error:#}", job.gid);
+                }
+            }
+        } else {
+            let mut released = Vec::new();
+            for (gid, _, start_at) in rows.iter().filter(|(_, _, at)| *at <= now) {
+                match self.aria2.unpause(gid).await {
+                    Ok(()) => released.push(gid.clone()),
+                    Err(error) => {
+                        let message = format!("{error:#}").to_ascii_lowercase();
+                        if message.contains("not found")
+                            || message.contains("not paused")
+                            || message.contains("cannot be unpaused")
+                        {
+                            released.push(gid.clone());
+                        } else {
+                            log::debug!("could not release {gid} at {start_at}: {error:#}");
+                        }
+                    }
+                }
+            }
+            self.db.unschedule_starts(released).await?;
+        }
+        self.db.scheduled_starts().await
     }
 
     /// The torrent engine, or a readable error when it never started.
@@ -286,4 +378,10 @@ impl Backend {
             .clone()
             .context("the BitTorrent session is not running")
     }
+}
+
+fn local_minute() -> u32 {
+    crate::gtk::glib::DateTime::now_local()
+        .map(|now| (now.hour() * 60 + now.minute()) as u32)
+        .unwrap_or_default()
 }
