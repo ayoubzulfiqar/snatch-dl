@@ -2951,11 +2951,14 @@ mod tests {
 
         let during = files_in(&dir);
         assert_eq!(
-            during,
-            ["pause test.job4.part1.mp4"],
-            "unexpected files: {during:?}"
+            during.len(),
+            1,
+            "only the staging directory should exist during the pause: {during:?}"
         );
-        let first = crate::processor::probe_duration(&dir.join("pause test.job4.part1.mp4"))
+        let staging = dir.join(&during[0]);
+        assert!(staging.is_dir(), "the paused part has not been published");
+        assert_eq!(files_in(&staging), ["part-1.mp4"]);
+        let first = crate::processor::probe_duration(&staging.join("part-1.mp4"))
             .await
             .expect("ffprobe reads the paused part")
             .expect("the paused part has a duration")
