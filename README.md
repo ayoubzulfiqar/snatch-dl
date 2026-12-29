@@ -54,7 +54,7 @@ Want to change something?
 | What | Command |
 |---|---|
 | Skip the extra tools | <code>curl -fsSL …/get.sh &vert; sh -s -- --no-extras</code> |
-| Pick a version | <code>curl -fsSL …/get.sh &vert; sh -s -- --version 4.17.1</code> |
+| Pick a version | <code>curl -fsSL …/get.sh &vert; sh -s -- --version 4.18.0</code> |
 | Remove Snatch | <code>curl -fsSL …/get.sh &vert; sh -s -- --uninstall</code> |
 
 Do not trust a script you have not read? Good. [Read it first](get.sh). It is
@@ -65,9 +65,9 @@ short and does nothing clever.
 Every release has one for each kind of Linux:
 
 ```bash
-sudo apt install ./snatch-dl_4.17.1-1_amd64.deb            # Debian, Ubuntu, Mint
-sudo dnf install ./snatch-dl-4.17.1-1.x86_64.rpm           # Fedora, RHEL, openSUSE
-sudo pacman -U ./snatch-dl-4.17.1-1-x86_64.pkg.tar.zst     # Arch, Manjaro
+sudo apt install ./snatch-dl_4.18.0-1_amd64.deb            # Debian, Ubuntu, Mint
+sudo dnf install ./snatch-dl-4.18.0-1.x86_64.rpm           # Fedora, RHEL, openSUSE
+sudo pacman -U ./snatch-dl-4.18.0-1-x86_64.pkg.tar.zst     # Arch, Manjaro
 ```
 
 There is a `.tar.gz` for anything else.
@@ -680,7 +680,7 @@ good at it.
 The window and the engines run apart. That is why the window never freezes
 while four downloads are going.
 
-**Building it yourself** needs Rust, the GTK4 and libadwaita headers, a C
+**Building it yourself** needs Rust 1.98 or newer, the GTK4 and libadwaita headers, a C
 compiler, **cmake** and **clang**. Those last three are for the parts written
 in C that get built from source: the database, and the TLS that lets Snatch
 present itself as a browser. On Arch that is `base-devel` plus `cmake clang`;

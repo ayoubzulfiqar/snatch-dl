@@ -3,7 +3,7 @@ resolver = "3"
 members = ["snatch-gui", "snatch-nmh"]
 
 [workspace.package]
-version = "4.17.1"
+version = "4.18.0"
 edition = "2024"
 rust-version = "1.98"
 license-file = "LICENSE"

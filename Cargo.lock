@@ -4488,7 +4488,7 @@ checksum = "a45c9b37f353e2af7d6d19bee9af91fb0c46dec0cdf92fa014e882ee916cb56b"
 
 [[package]]
 name = "snatch-gui"
-version = "4.17.1"
+version = "4.18.0"
 dependencies = [
  "anyhow",
  "async-channel",
@@ -4517,7 +4517,7 @@ dependencies = [
 
 [[package]]
 name = "snatch-nmh"
-version = "4.17.1"
+version = "4.18.0"
 dependencies = [
  "anyhow",
  "serde",
