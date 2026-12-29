@@ -770,7 +770,10 @@ impl SettingsPage {
                 let weak = Rc::downgrade(&ui);
 
                 glib::spawn_future_local(async move {
-                    let outcome = backend.apply_settings(next).await;
+                    let engine = backend.clone();
+                    let outcome = backend
+                        .offload(async move { engine.apply_settings(next).await })
+                        .await;
                     button.set_sensitive(true);
                     let Some(ui) = weak.upgrade() else { return };
                     match outcome {
@@ -820,7 +823,12 @@ impl SettingsPage {
                     let handles = handles.clone();
                     let root = root.clone();
                     glib::spawn_future_local(async move {
-                        let outcome = backend.apply_settings(Settings::default()).await;
+                        let engine = backend.clone();
+                        let outcome = backend
+                            .offload(
+                                async move { engine.apply_settings(Settings::default()).await },
+                            )
+                            .await;
                         let Some(ui) = inner.upgrade() else { return };
                         match outcome {
                             Ok(_) => {

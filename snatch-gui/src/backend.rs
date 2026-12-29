@@ -43,6 +43,7 @@ pub struct Backend {
     /// Live settings, shared with every engine that reads them.
     pub settings: Arc<std::sync::RwLock<crate::settings::Settings>>,
     settings_path: PathBuf,
+    apply_lock: Arc<tokio::sync::Mutex<()>>,
     /// Handed to each new scrape so its progress reaches the UI.
     pub gallery_events: tokio::sync::mpsc::Sender<crate::gallery::GalleryEvent>,
     /// Handed to each new extraction so its progress reaches the UI.
@@ -92,6 +93,7 @@ impl Backend {
             managed_bin_dir,
             settings,
             settings_path,
+            apply_lock: Arc::new(tokio::sync::Mutex::new(())),
             gallery_events,
             video_events,
             wget_events,
@@ -137,8 +139,8 @@ impl Backend {
         &self,
         next: crate::settings::Settings,
     ) -> Result<Vec<&'static str>> {
+        let _apply = self.apply_lock.lock().await;
         let next = next.clamped();
-        let previous = self.settings();
 
         // A folder that cannot be used is refused here, with the reason,
         // rather than saved and discovered at the next launch.
@@ -148,28 +150,26 @@ impl Backend {
             })?;
         }
 
-        {
+        let previous = {
             let mut guard = self
                 .settings
                 .write()
                 .unwrap_or_else(|poison| poison.into_inner());
-            *guard = next.clone();
-        }
-        next.save(&self.settings_path)
-            .context("could not save settings")?;
+            next.save(&self.settings_path)
+                .context("could not save settings")?;
+            std::mem::replace(&mut *guard, next.clone())
+        };
 
         // Per-download options apply to the next download immediately.
         self.aria2
             .set_download_options(next.aria2_download_options());
+        self.aria2.set_categorise(next.download.categorise);
 
         // The short list aria2 accepts while running.
-        if let Err(error) = self
+        let live_result = self
             .aria2
             .change_global_options(next.aria2_live_options())
-            .await
-        {
-            log::warn!("could not apply live aria2 options: {error:#}");
-        }
+            .await;
 
         // The upload cap is the one torrent setting librqbit changes live.
         if previous.torrent.max_upload_kib != next.torrent.max_upload_kib
@@ -210,24 +210,8 @@ impl Backend {
         if previous.interface.download_dir != next.interface.download_dir {
             restart_needed.push("download folder");
         }
+        live_result.context("settings were saved, but aria2 could not apply its live options")?;
         Ok(restart_needed)
-    }
-
-    /// Save settings without touching any engine.
-    ///
-    /// Used for incidental state such as the last-visited page, which must not
-    /// re-apply aria2 options or claim a restart is needed.
-    #[allow(dead_code, reason = "kept for callers that already hold a full copy")]
-    pub async fn persist_only(&self, next: crate::settings::Settings) -> Result<()> {
-        {
-            let mut guard = self
-                .settings
-                .write()
-                .unwrap_or_else(|poison| poison.into_inner());
-            *guard = next.clone();
-        }
-        next.save(&self.settings_path)
-            .context("could not save settings")
     }
 
     /// Change one thing about the settings and save, atomically.
