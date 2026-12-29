@@ -6,6 +6,9 @@ on:
   pull_request:
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 env:
   CARGO_TERM_COLOR: always
   # A CI failure should be a real failure, not a flaky network retry.
@@ -16,7 +19,9 @@ jobs:
     name: Build, lint and test
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       # GTK4 and libadwaita are C libraries; the Rust bindings need their
       # headers and pkg-config files at build time.
@@ -24,7 +29,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install --no-install-recommends -y \
-            libgtk-4-dev libadwaita-1-dev pkg-config libwebkitgtk-6.0-dev
+            libgtk-4-dev libadwaita-1-dev pkg-config libwebkitgtk-6.0-dev cmake clang
 
       # Optional at runtime, but the processor and archive tests exercise the
       # real binaries end to end; without these they skip themselves, which is
@@ -32,25 +37,33 @@ jobs:
       - name: Install test dependencies
         run: sudo apt-get install --no-install-recommends -y ffmpeg p7zip-full wget2
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1
         with:
+          toolchain: stable
           components: rustfmt, clippy
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
       - name: Formatting
         run: cargo fmt --all -- --check
 
       - name: Clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
 
       - name: Tests
-        run: cargo test --workspace --release
+        run: cargo test --locked --workspace --release
+
+      - name: Build without the embedded browser
+        run: cargo check --locked -p snatch-gui --no-default-features
 
       - name: Extension
         run: |
           node --check extension/background.js
           node --check extension/content.js
+          node --check snatch-gui/src/ui/mse-hook.js
+          cmp extension/background.js snatch-extension-brave/background.js
+          cmp extension/content.js snatch-extension-brave/content.js
+          cmp extension/manifest.json snatch-extension-brave/manifest.json
           python3 - <<'CHECK'
           import base64, hashlib, json, pathlib, re, sys
 
@@ -165,4 +178,7 @@ jobs:
           CHECK
 
       - name: Installer syntax
-        run: bash -n install.sh
+        run: |
+          bash -n install.sh
+          sh -n get.sh
+          bash -n packaging/PKGBUILD
