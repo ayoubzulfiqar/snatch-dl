@@ -839,7 +839,9 @@ function pickFilename(item, hint, url) {
 
 function checkReply(reply) {
   if (!reply || reply.ok !== true) {
-    throw new Error((reply && reply.error) || "Snatch rejected the download");
+    const error = new Error((reply && reply.error) || "Snatch rejected the download");
+    error.retryable = !reply || reply.retryable === true;
+    throw error;
   }
   return reply;
 }
@@ -915,6 +917,9 @@ async function cookieHeader(url, site) {
 /** Build the wire payload and push it to the native host. */
 async function handOff(details) {
   const message = { url: details.url };
+  if (details.handoffId) {
+    message.handoff_id = details.handoffId;
+  }
   if (details.kind) {
     message.kind = details.kind;
   }
@@ -990,10 +995,9 @@ async function handOff(details) {
  *      browser: cancelling a completed item is a silent no-op in Chromium,
  *      and erasing it afterwards hid a finished file from the shelf while
  *      Snatch fetched a second copy.
- *   2. Cancel it, and confirm it is interrupted, for the same reason.
- *   3. Hand it to Snatch. Only on success is the item erased from the shelf;
- *      on failure the browser is asked to carry on with it, and failing
- *      that to start it again, so a download is never simply lost.
+ *   2. Ask Snatch to accept the download. A transport retry reuses the same ID.
+ *   3. Cancel and erase the browser item after acceptance. On a failed
+ *      handoff, ask the browser to finish the original item.
  */
 async function hijack(item) {
   if (!(await isEnabled())) {
@@ -1032,42 +1036,52 @@ async function hijack(item) {
     console.info("Snatch: the browser download was not in flight; leaving it", error);
     return;
   }
-  let current = await lookupDownload(item.id);
+  const current = await lookupDownload(item.id);
   if (!current || current.state !== "in_progress" || !current.paused) {
+    if (!current) {
+      await api.downloads.resume(item.id).catch(() => {});
+    }
     console.info("Snatch: the browser download finished before it could be taken over");
+    return;
+  }
+
+  const filename = pickFilename(item, hint, url);
+  const details = {
+    url: url,
+    handoffId: crypto.randomUUID(),
+    filename: filename,
+    referer: item.referrer || hint.referer,
+    userAgent: hint.userAgent,
+    // The headers the browser's own request carried. A link behind a login
+    // is refused without them, and that is exactly the download somebody
+    // most wants a manager for.
+    headers: headersFor([url]),
+    mime: item.mime || hint.mime,
+    size: item.totalBytes > 0 ? item.totalBytes : hint.size
+  };
+  try {
+    try {
+      await handOff(details);
+    } catch (error) {
+      if (error.retryable === false) throw error;
+      await handOff(details);
+    }
+  } catch (error) {
+    console.error("Snatch: hand-off failed; giving the download back to the browser", error);
+    flashBadge("!", "#e01b24");
+    await giveBack(item.id, url);
     return;
   }
 
   try {
     await api.downloads.cancel(item.id);
   } catch (error) {
-    console.warn("Snatch: could not cancel the browser download", error);
-    return;
-  }
-  current = await lookupDownload(item.id);
-  if (!current || current.state !== "interrupted") {
-    console.info("Snatch: the browser download completed anyway; leaving it on the shelf");
-    return;
-  }
-
-  const filename = pickFilename(item, hint, url);
-  try {
-    await handOff({
-      url: url,
-      filename: filename,
-      referer: item.referrer || hint.referer,
-      userAgent: hint.userAgent,
-      // The headers the browser's own request carried. A link behind a login
-      // is refused without them, and that is exactly the download somebody
-      // most wants a manager for.
-      headers: headersFor([url]),
-      mime: item.mime || hint.mime,
-      size: item.totalBytes > 0 ? item.totalBytes : hint.size
-    });
-  } catch (error) {
-    console.error("Snatch: hand-off failed; giving the download back to the browser", error);
-    flashBadge("!", "#e01b24");
+    console.warn("Snatch: could not cancel the accepted browser download", error);
     await giveBack(item.id, url);
+    return;
+  }
+  const interrupted = await lookupDownload(item.id);
+  if (!interrupted || interrupted.state !== "interrupted") {
     return;
   }
 

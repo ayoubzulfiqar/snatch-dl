@@ -132,6 +132,8 @@ pub struct DownloadRequest {
     pub kind: JobKind,
     pub url: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handoff_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub filename: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cookies: Option<String>,
@@ -324,6 +326,7 @@ impl DownloadRequest {
         Self {
             kind: JobKind::Download,
             url: url.into(),
+            handoff_id: None,
             filename: None,
             cookies: None,
             referer: None,

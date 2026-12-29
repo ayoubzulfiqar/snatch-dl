@@ -6,8 +6,10 @@
 //! runtime and hands the result back, which is the only safe way for a GTK
 //! callback to touch any of these engines.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 
@@ -21,7 +23,12 @@ use crate::wget::WgetEngine;
 use crate::ytdlp::VideoEngine;
 
 /// How long a published-digest lookup may hold a download up.
-const CHECKSUM_LOOKUP: std::time::Duration = std::time::Duration::from_secs(8);
+const CHECKSUM_LOOKUP: Duration = Duration::from_secs(8);
+
+struct Handoff {
+    created: Instant,
+    result: Arc<tokio::sync::OnceCell<String>>,
+}
 
 #[derive(Clone)]
 pub struct Backend {
@@ -45,6 +52,7 @@ pub struct Backend {
     settings_path: PathBuf,
     apply_lock: Arc<tokio::sync::Mutex<()>>,
     admission: Arc<tokio::sync::Mutex<()>>,
+    handoffs: Arc<std::sync::Mutex<HashMap<String, Handoff>>>,
     /// Handed to each new scrape so its progress reaches the UI.
     pub gallery_events: tokio::sync::mpsc::Sender<crate::gallery::GalleryEvent>,
     /// Handed to each new extraction so its progress reaches the UI.
@@ -96,6 +104,7 @@ impl Backend {
             settings_path,
             apply_lock: Arc::new(tokio::sync::Mutex::new(())),
             admission: Arc::new(tokio::sync::Mutex::new(())),
+            handoffs: Arc::default(),
             gallery_events,
             video_events,
             wget_events,
@@ -279,10 +288,49 @@ impl Backend {
     /// Admit a plain download through the same path for the UI and native host.
     pub async fn queue_download(
         &self,
-        mut request: crate::types::DownloadRequest,
+        request: crate::types::DownloadRequest,
         discover_checksum: bool,
     ) -> Result<String> {
         request.validate()?;
+        let Some(id) = request.handoff_id.as_deref() else {
+            return self.admit_download(request, discover_checksum).await;
+        };
+        if id.len() != 36
+            || !id
+                .bytes()
+                .all(|byte| byte.is_ascii_hexdigit() || byte == b'-')
+        {
+            anyhow::bail!("the browser handoff ID is invalid");
+        }
+        let receipt = {
+            let mut handoffs = self
+                .handoffs
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            handoffs.retain(|_, entry| entry.created.elapsed() < Duration::from_secs(600));
+            if handoffs.len() >= 4096 && !handoffs.contains_key(id) {
+                anyhow::bail!("too many pending browser handoffs");
+            }
+            handoffs
+                .entry(id.to_owned())
+                .or_insert_with(|| Handoff {
+                    created: Instant::now(),
+                    result: Arc::default(),
+                })
+                .result
+                .clone()
+        };
+        receipt
+            .get_or_try_init(|| self.admit_download(request, discover_checksum))
+            .await
+            .cloned()
+    }
+
+    async fn admit_download(
+        &self,
+        mut request: crate::types::DownloadRequest,
+        discover_checksum: bool,
+    ) -> Result<String> {
         let settings = self.settings();
         if discover_checksum && request.checksum.is_none() && settings.download.verify_downloads {
             let name = request.display_name();

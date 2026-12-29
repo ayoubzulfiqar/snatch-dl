@@ -65,7 +65,7 @@ const OK_FIELD: &str = "ok";
 
 /// A reply this host generated itself, because the GUI never got the chance.
 fn failure(error: impl Into<String>) -> Value {
-    json!({ "ok": false, "error": error.into() })
+    json!({ "ok": false, "error": error.into(), "retryable": true })
 }
 
 fn main() -> ExitCode {
