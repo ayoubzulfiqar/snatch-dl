@@ -23,6 +23,7 @@ use crate::types::{DownloadRequest, IpcResponse, JobKind, UiEvent};
 
 /// A hand-off is a URL plus a cookie header; 256 KiB is generous.
 const MAX_REQUEST_BYTES: u64 = 256 * 1024;
+const MAX_CLIENTS: usize = 16;
 /// A client that cannot send its one line in this long is broken or hostile.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 /// The longest any request may take to answer, as a backstop only.
@@ -68,12 +69,17 @@ pub async fn bind(path: &Path) -> Result<UnixListener> {
 
 /// Accept hand-offs forever. Never returns under normal operation.
 pub async fn serve(listener: UnixListener, backend: Backend, events: Sender<UiEvent>) {
+    let capacity = std::sync::Arc::new(tokio::sync::Semaphore::new(MAX_CLIENTS));
     loop {
         match listener.accept().await {
             Ok((stream, _)) => {
+                let Ok(permit) = capacity.clone().try_acquire_owned() else {
+                    continue;
+                };
                 let backend = backend.clone();
                 let events = events.clone();
                 tokio::spawn(async move {
+                    let _permit = permit;
                     let outcome = timeout(ANSWER_TIMEOUT, handle(stream, backend, events))
                         .await
                         .unwrap_or_else(|_| Err(anyhow!("the request took too long to answer")));
@@ -105,7 +111,13 @@ async fn handle(stream: UnixStream, backend: Backend, events: Sender<UiEvent>) -
         return Ok(());
     }
 
-    let outcome = accept_request(&line, &backend, &events).await;
+    let outcome = if line.ends_with('\n') {
+        accept_request(&line, &backend, &events).await
+    } else {
+        Err(anyhow!(
+            "the IPC request was too large or missing its line terminator"
+        ))
+    };
     let response = match &outcome {
         Ok(response) => response.clone(),
         Err(error) => IpcResponse::rejected(format!("{error:#}")),

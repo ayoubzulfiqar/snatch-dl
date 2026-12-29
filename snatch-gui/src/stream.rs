@@ -701,6 +701,7 @@ async fn dash_liveness(
     // Through the same proxy the recording will use. The manifest is
     // fetched as the browser, for the same reason everything else is.
     let mut builder = wreq::Client::builder()
+        .redirect(wreq::redirect::Policy::none())
         .timeout(PROBE_TIMEOUT)
         .emulation(crate::network::browser_profile());
     builder = match proxy_url {
@@ -722,8 +723,22 @@ async fn dash_liveness(
     if !response.status().is_success() {
         return None;
     }
-    let body = response.bytes().await.ok()?;
-    let xml = std::str::from_utf8(&body[..body.len().min(MAX_MANIFEST_BYTES)]).ok()?;
+    if response
+        .content_length()
+        .is_some_and(|length| length > MAX_MANIFEST_BYTES as u64)
+    {
+        return None;
+    }
+    let mut body = Vec::new();
+    let mut chunks = std::pin::pin!(response.bytes_stream());
+    while let Some(chunk) = futures::StreamExt::next(&mut chunks).await {
+        let chunk = chunk.ok()?;
+        if chunk.len() > MAX_MANIFEST_BYTES - body.len() {
+            return None;
+        }
+        body.extend_from_slice(&chunk);
+    }
+    let xml = std::str::from_utf8(&body).ok()?;
 
     let mpd = dash_mpd::parse(xml)
         .map_err(|error| log::debug!("{url} is not a manifest we can read: {error}"))

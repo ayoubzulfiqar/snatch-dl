@@ -152,7 +152,7 @@ fn run() -> Result<glib::ExitCode> {
         spawn_args: current.aria2_spawn_args(),
     };
 
-    let (events_tx, events_rx) = async_channel::unbounded::<UiEvent>();
+    let (events_tx, events_rx) = async_channel::bounded::<UiEvent>(EVENT_QUEUE);
 
     // Bind before anything else can race us for the path.
     let listener = runtime.block_on(ipc::bind(&socket_path))?;
