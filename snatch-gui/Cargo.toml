@@ -54,7 +54,7 @@ wreq-util = "0.2"
 
 # Decodes the base64 the in-page capture hook sends its media chunks as. Only
 # needed with the browser, so it rides the same feature.
-base64 = { version = "0.22", optional = true }
+base64 = { version = "0.23", optional = true }
 
 # `killpg`, so cancelling a yt-dlp job also ends the ffmpeg and JavaScript
 # runtime it spawned. Already in the tree through tokio.
@@ -72,7 +72,7 @@ librqbit = { version = "9.0", default-features = false, features = ["rust-tls"] 
 
 # `bundled` compiles SQLite from source, so there is no libsqlite3-dev to chase
 # across distributions.
-rusqlite = { version = "0.40", features = ["bundled"] }
+rusqlite = { version = "0.44", features = ["bundled"] }
 
 url = "2.5"
 tempfile = "3"

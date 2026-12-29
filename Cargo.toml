@@ -14,7 +14,7 @@ homepage = "https://ayoubzulfiqar.com/projects"
 [workspace.dependencies]
 anyhow = "1.0"
 async-channel = "2.3"
-dirs = "6.0"
+dirs = "7"
 env_logger = "0.11"
 futures = "0.3"
 log = "0.4"
