@@ -409,6 +409,12 @@ impl MirrorEngine {
             .unwrap_or_else(|poison| poison.into_inner())
     }
 
+    pub fn begin_shutdown(&self) {
+        for task in self.jobs().values() {
+            task.abort();
+        }
+    }
+
     pub fn running_count(&self) -> usize {
         self.jobs().len()
     }
@@ -436,6 +442,7 @@ impl MirrorEngine {
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 
         let engine = Arc::clone(self);
+        let mut jobs = self.jobs();
         let task = tokio::spawn(async move {
             match engine
                 .run(job_id, &config, &settings, &proxies, &events)
@@ -463,7 +470,7 @@ impl MirrorEngine {
             engine.jobs().remove(&job_id);
         });
 
-        self.jobs().insert(job_id, task);
+        jobs.insert(job_id, task);
         Ok(job_id)
     }
 

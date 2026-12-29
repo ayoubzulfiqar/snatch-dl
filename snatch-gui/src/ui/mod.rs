@@ -501,6 +501,16 @@ impl Ui {
             pending_archives: RefCell::new(std::collections::HashMap::new()),
             scheduled_starts: RefCell::new(std::collections::HashMap::new()),
         });
+        ui.window.connect_close_request({
+            let weak = Rc::downgrade(&ui);
+            move |_| {
+                if let Some(ui) = weak.upgrade() {
+                    ui.request_shutdown();
+                    return glib::Propagation::Stop;
+                }
+                glib::Propagation::Proceed
+            }
+        });
         ui.install_actions(app);
         ui.scraper.wire(&ui);
         ui.settings_page.build(&ui);
@@ -669,10 +679,7 @@ impl Ui {
         use crate::settings::WhenFinished;
 
         if action == WhenFinished::Quit {
-            self.toast("Queue empty — closing");
-            if let Some(app) = self.window.application() {
-                app.quit();
-            }
+            self.run_power_action_when_idle(action);
             return;
         }
 
@@ -738,7 +745,43 @@ impl Ui {
                 && !ui.has_pending_work()
                 && backend.settings().interface.when_finished == action
             {
-                ui.run_power_action(action);
+                if action == crate::settings::WhenFinished::Quit {
+                    ui.request_shutdown();
+                } else {
+                    ui.run_power_action(action);
+                }
+            }
+        });
+    }
+
+    fn request_shutdown(self: &Rc<Self>) {
+        if !self.backend.begin_shutdown() {
+            return;
+        }
+        self.invalidate_finish_action();
+        self.window.set_sensitive(false);
+        #[cfg(feature = "webview")]
+        self.browser.finish_all_captures();
+
+        let backend = self.backend.clone();
+        let ui = self.clone();
+        glib::spawn_future_local(async move {
+            let engine = backend.clone();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+            let result = backend
+                .offload(async move {
+                    tokio::time::timeout_at(deadline.into(), engine.drain()).await?;
+                    Ok(())
+                })
+                .await;
+            if let Err(error) = result {
+                log::warn!("some jobs could not finish before shutdown: {error:#}");
+            }
+            while ui.downloads.has_pending_captures() && std::time::Instant::now() < deadline {
+                glib::timeout_future(std::time::Duration::from_millis(100)).await;
+            }
+            if let Some(app) = ui.window.application() {
+                app.quit();
             }
         });
     }
@@ -1152,13 +1195,7 @@ impl Ui {
                 self.downloads.handle_wget(self, event);
                 self.refresh_title();
             }
-            UiEvent::Quit => {
-                if let Some(app) = self.window.application() {
-                    app.quit();
-                } else {
-                    self.window.close();
-                }
-            }
+            UiEvent::Quit => self.request_shutdown(),
         }
         if self.finish_dialog.borrow().is_some() && self.has_pending_work() {
             self.invalidate_finish_action();

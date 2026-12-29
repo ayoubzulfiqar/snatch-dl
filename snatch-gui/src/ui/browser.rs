@@ -503,6 +503,13 @@ impl BrowserPage {
             .map(|(id, _)| *id)
     }
 
+    pub fn finish_all_captures(self: &Rc<Self>) {
+        let ids: Vec<_> = self.captures.borrow().keys().copied().collect();
+        for id in ids {
+            self.save_capture(id);
+        }
+    }
+
     /// Stop a capture and mux what it took into a file.
     ///
     /// Called from the Downloads row's stop button, and whenever a capture's

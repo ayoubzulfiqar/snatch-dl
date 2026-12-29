@@ -248,6 +248,12 @@ impl GalleryEngine {
             .is_some_and(|task| !task.is_finished())
     }
 
+    pub fn begin_shutdown(&self) {
+        for (_, stop) in self.stops().drain() {
+            let _ = stop.send(());
+        }
+    }
+
     pub fn running_count(&self) -> usize {
         self.jobs().values().filter(|t| !t.is_finished()).count()
     }
@@ -303,6 +309,7 @@ impl GalleryEngine {
         self.stops().insert(batch_id, stop);
 
         let engine = Arc::clone(self);
+        let mut jobs = self.jobs();
         let task = tokio::spawn(async move {
             let outcome = engine
                 .run(batch_id, &url, &config, proxies.as_ref(), &events, stopped)
@@ -334,7 +341,7 @@ impl GalleryEngine {
             engine.stops().remove(&batch_id);
         });
 
-        self.jobs().insert(batch_id, task);
+        jobs.insert(batch_id, task);
         Ok(batch_id)
     }
 

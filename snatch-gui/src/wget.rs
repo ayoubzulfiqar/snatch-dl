@@ -248,6 +248,12 @@ impl WgetEngine {
             .unwrap_or_else(|poison| poison.into_inner())
     }
 
+    pub fn begin_shutdown(&self) {
+        for task in self.jobs().values() {
+            task.abort();
+        }
+    }
+
     pub fn running_count(&self) -> usize {
         self.jobs()
             .values()

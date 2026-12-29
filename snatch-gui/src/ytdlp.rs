@@ -544,6 +544,20 @@ impl VideoEngine {
         }
     }
 
+    pub fn begin_shutdown(&self) {
+        let ids: Vec<_> = self.jobs().keys().copied().collect();
+        for id in ids {
+            if !self.stop(id) {
+                if let Some(group) = self.groups().remove(&id) {
+                    kill_group(group);
+                }
+                if let Some(task) = self.jobs().get(&id) {
+                    task.abort();
+                }
+            }
+        }
+    }
+
     pub fn running_count(&self) -> usize {
         self.jobs()
             .values()
@@ -602,6 +616,7 @@ impl VideoEngine {
             .await;
 
         let engine = Arc::clone(self);
+        let mut jobs = self.jobs();
         let task = tokio::spawn(async move {
             let outcome = engine
                 .extract(job_id, &url, &config, proxies.as_ref(), &events)
@@ -631,7 +646,7 @@ impl VideoEngine {
             engine.jobs().remove(&job_id);
         });
 
-        self.jobs().insert(job_id, task);
+        jobs.insert(job_id, task);
         Ok(job_id)
     }
 
@@ -676,6 +691,7 @@ impl VideoEngine {
         self.controls().insert(job_id, control);
 
         let engine = Arc::clone(self);
+        let mut jobs = self.jobs();
         let task = tokio::spawn(async move {
             let outcome =
                 crate::stream::record(job_id, &job, proxies.as_ref(), commands, &events).await;
@@ -710,7 +726,7 @@ impl VideoEngine {
             engine.jobs().remove(&job_id);
         });
 
-        self.jobs().insert(job_id, task);
+        jobs.insert(job_id, task);
         Ok(job_id)
     }
 

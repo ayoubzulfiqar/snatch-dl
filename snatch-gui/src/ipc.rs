@@ -152,6 +152,7 @@ async fn accept_request(
         .context("the request was not a valid Snatch download request")?;
     request.validate()?;
 
+    backend.ensure_accepting()?;
     let name = request.display_name();
     let kind = request.inferred_kind();
 

@@ -9,6 +9,7 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
@@ -53,6 +54,7 @@ pub struct Backend {
     apply_lock: Arc<tokio::sync::Mutex<()>>,
     admission: Arc<tokio::sync::Mutex<()>>,
     handoffs: Arc<std::sync::Mutex<HashMap<String, Handoff>>>,
+    shutting_down: Arc<AtomicBool>,
     /// Handed to each new scrape so its progress reaches the UI.
     pub gallery_events: tokio::sync::mpsc::Sender<crate::gallery::GalleryEvent>,
     /// Handed to each new extraction so its progress reaches the UI.
@@ -105,6 +107,7 @@ impl Backend {
             apply_lock: Arc::new(tokio::sync::Mutex::new(())),
             admission: Arc::new(tokio::sync::Mutex::new(())),
             handoffs: Arc::default(),
+            shutting_down: Arc::default(),
             gallery_events,
             video_events,
             wget_events,
@@ -291,6 +294,7 @@ impl Backend {
         request: crate::types::DownloadRequest,
         discover_checksum: bool,
     ) -> Result<String> {
+        self.ensure_accepting()?;
         request.validate()?;
         let Some(id) = request.handoff_id.as_deref() else {
             return self.admit_download(request, discover_checksum).await;
@@ -341,6 +345,7 @@ impl Backend {
         }
 
         let _admission = self.admission.lock().await;
+        self.ensure_accepting()?;
         let now = crate::settings::now_unix();
         let minute = local_minute();
         let start = request.start_at.filter(|at| *at > now);
@@ -418,6 +423,27 @@ impl Backend {
             self.db.unschedule_starts(released).await?;
         }
         self.db.scheduled_starts().await
+    }
+
+    pub fn ensure_accepting(&self) -> Result<()> {
+        if self.shutting_down.load(Ordering::Acquire) {
+            anyhow::bail!("Snatch is closing");
+        }
+        Ok(())
+    }
+
+    pub fn begin_shutdown(&self) -> bool {
+        !self.shutting_down.swap(true, Ordering::AcqRel)
+    }
+
+    pub async fn drain(&self) {
+        self.video.begin_shutdown();
+        self.gallery.begin_shutdown();
+        self.wget.begin_shutdown();
+        self.mirrors.begin_shutdown();
+        while self.jobs_in_progress() {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
     }
 
     pub fn jobs_in_progress(&self) -> bool {
