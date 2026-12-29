@@ -45,40 +45,20 @@ const PROGRESS_TEMPLATE: &str = concat!(
     "|%(progress.fragment_index)s|%(progress.fragment_count)s"
 );
 
-/// Make yt-dlp send the request the page's player sent.
-///
-/// Without this, yt-dlp arrives at a signed CDN, a members-only video or a
-/// site that checks `Origin` as a stranger, and is refused. The browser
-/// watched the real request go out, so these are copied rather than guessed.
-///
-/// Cookies go through `--add-header` rather than a file on purpose: yt-dlp
-/// scopes a header cookie to the domain of the URL being fetched, which is
-/// the same rule a cookie file would give it, and nothing has to write the
-/// user's session to disk to say so.
+/// yt-dlp scopes an input Cookie header to its cookie jar. Other headers
+/// supplied on the command line apply to the entire extraction.
 fn apply_headers(command: &mut Command, headers: &crate::stream::Headers) {
-    if let Some(referer) = clean_header(headers.referer.as_deref()) {
+    if let Some(referer) = headers.subprocess_referer() {
         command.arg("--referer").arg(referer);
     }
-    if let Some(agent) = clean_header(headers.user_agent.as_deref()) {
+    if let Some(agent) = headers.agent() {
         command.arg("--user-agent").arg(agent);
     }
     if let Some(cookies) = clean_header(headers.cookies.as_deref()) {
         command.arg("--add-header").arg(format!("Cookie:{cookies}"));
     }
-    for (name, value) in &headers.extra {
-        // Named above; sending them twice is how a request ends up with two
-        // Referers and gets refused by a server that reads the second one.
-        if matches!(
-            name.to_ascii_lowercase().as_str(),
-            "referer" | "cookie" | "user-agent"
-        ) {
-            continue;
-        }
-        let (Some(name), Some(value)) = (clean_header(Some(name)), clean_header(Some(value)))
-        else {
-            continue;
-        };
-        command.arg("--add-header").arg(format!("{name}:{value}"));
+    if let Some(origin) = headers.subprocess_origin() {
+        command.arg("--add-header").arg(format!("Origin:{origin}"));
     }
 }
 
@@ -2127,20 +2107,9 @@ mod probe_tests {
         assert!(!distil(&info).live);
     }
 
-    /// The same journey as the ffmpeg one, through the other engine.
-    ///
-    /// yt-dlp is what handles a site Snatch knows, so the headers have to
-    /// reach it too. A members-only video or a signed CDN refuses the probe
-    /// without them, and what the reader sees is "no qualities found" on a
-    /// page that plays fine in the tab.
-    ///
-    /// What is asserted is what the *server* saw, not what yt-dlp made of the
-    /// answer. The point of the exercise is that the request Snatch makes
-    /// looks like the request the player made; how a particular yt-dlp
-    /// version then describes a test clip is a separate question, and one
-    /// that would make this test fail for the wrong reason later.
+    /// Check the public request context and credential filtering at the process boundary.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_header_the_site_insists_on_reaches_yt_dlp() {
+    async fn yt_dlp_receives_public_context_without_custom_credentials() {
         use std::sync::Arc;
         use std::sync::atomic::{AtomicUsize, Ordering};
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -2179,10 +2148,9 @@ mod probe_tests {
                         let read = socket.read(&mut scratch).await.unwrap_or(0);
                         let request =
                             String::from_utf8_lossy(&scratch[..read]).to_ascii_lowercase();
-                        // Every one of the three: the site's own token, the
-                        // referer a CDN checks, and the browser's user agent.
-                        let allowed = request.contains("x-playback-token: let-me-in")
-                            && request.contains("referer: https://watch.example/live")
+                        let allowed = !request.contains("x-playback-token:")
+                            && request.contains("origin: https://watch.example")
+                            && request.contains("referer: https://watch.example/")
                             && request.contains("user-agent: snatch-test/1.0");
                         if allowed {
                             admitted.fetch_add(1, Ordering::SeqCst);
@@ -2221,12 +2189,15 @@ mod probe_tests {
             referer: Some("https://watch.example/live".to_owned()),
             user_agent: Some("snatch-test/1.0".to_owned()),
             cookies: None,
-            extra: vec![("X-Playback-Token".to_owned(), "let-me-in".to_owned())],
+            extra: vec![
+                ("Origin".to_owned(), "https://watch.example".to_owned()),
+                ("X-Playback-Token".to_owned(), "test-token".to_owned()),
+            ],
         };
         let _ = probe(&url, &headers, &proxies).await;
         assert!(
             admitted.load(Ordering::SeqCst) > 0,
-            "the referer, the user agent and the site's own header must all go out"
+            "public context must reach the server without the custom token"
         );
 
         std::fs::remove_dir_all(&dir).ok();

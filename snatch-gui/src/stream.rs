@@ -152,24 +152,34 @@ pub struct Headers {
 }
 
 impl Headers {
-    /// One `-headers` value: CRLF-separated lines, as ffmpeg wants them.
+    /// Only public request metadata can be passed as global subprocess headers.
+    /// Media tools can reuse these headers for redirects and nested resources.
+    pub(crate) fn subprocess_origin(&self) -> Option<String> {
+        let (_, value) = self
+            .extra
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case("origin"))?;
+        let value = clean(Some(value))?;
+        if value == "null" {
+            return Some("null".to_owned());
+        }
+        let origin = http_origin(value)?;
+        (value == origin || value.strip_suffix('/') == Some(origin.as_str())).then_some(origin)
+    }
+
+    pub(crate) fn subprocess_referer(&self) -> Option<String> {
+        http_origin(clean(self.referer.as_deref())?).map(|origin| format!("{origin}/"))
+    }
+
     fn as_field(&self) -> Option<String> {
         let mut lines = String::new();
-        if let Some(referer) = clean(self.referer.as_deref()) {
+        if let Some(referer) = self.subprocess_referer() {
             lines.push_str(&format!("Referer: {referer}\r\n"));
         }
-        // Named above, so a site that sent both does not get it twice.
-        for (name, value) in &self.extra {
-            let lowered = name.to_ascii_lowercase();
-            if matches!(lowered.as_str(), "referer" | "cookie" | "user-agent") {
-                continue;
-            }
-            let (Some(name), Some(value)) = (clean(Some(name)), clean(Some(value))) else {
-                continue;
-            };
-            lines.push_str(&format!("{name}: {value}\r\n"));
+        if let Some(origin) = self.subprocess_origin() {
+            lines.push_str(&format!("Origin: {origin}\r\n"));
         }
-        if lines.is_empty() { None } else { Some(lines) }
+        (!lines.is_empty()).then_some(lines)
     }
 
     fn scoped_cookies(&self, url: &str) -> Option<String> {
@@ -196,9 +206,14 @@ impl Headers {
         (!cookies.is_empty()).then(|| cookies.join("\n"))
     }
 
-    fn agent(&self) -> Option<String> {
-        clean(self.user_agent.as_deref()).map(str::to_owned)
+    pub(crate) fn agent(&self) -> Option<&str> {
+        clean(self.user_agent.as_deref()).filter(|value| !value.starts_with('-'))
     }
+}
+
+fn http_origin(value: &str) -> Option<String> {
+    let url = url::Url::parse(value).ok()?;
+    matches!(url.scheme(), "http" | "https").then(|| url.origin().ascii_serialization())
 }
 
 /// Reject a value that would break out of its header line.
@@ -207,7 +222,7 @@ impl Headers {
 /// headers of its own to the request ffmpeg makes.
 fn clean(value: Option<&str>) -> Option<&str> {
     let value = value.map(str::trim).filter(|value| !value.is_empty())?;
-    if value.contains(['\r', '\n', '\0']) || value.len() > 4096 {
+    if value.bytes().any(|byte| byte.is_ascii_control()) || value.len() > 4096 {
         return None;
     }
     Some(value)
@@ -2129,7 +2144,7 @@ mod tests {
         // The request the player made, so the manifest is not refused.
         assert_eq!(
             job.headers.as_field().as_deref(),
-            Some("Referer: https://live.example/watch\r\n")
+            Some("Referer: https://live.example/\r\n")
         );
 
         // A bare address typed into the window carries none of that.
@@ -2225,7 +2240,7 @@ mod tests {
         };
         assert_eq!(
             headers.as_field().as_deref(),
-            Some("Referer: https://example.com/watch\r\n")
+            Some("Referer: https://example.com/\r\n")
         );
         assert_eq!(
             headers
@@ -2233,8 +2248,32 @@ mod tests {
                 .as_deref(),
             Some("session=abc; path=/; domain=example.com; Secure")
         );
-        assert_eq!(headers.agent().as_deref(), Some("Mozilla/5.0"));
+        assert_eq!(headers.agent(), Some("Mozilla/5.0"));
         assert_eq!(Headers::default().as_field(), None);
+    }
+
+    #[test]
+    fn subprocess_context_strips_referer_secrets_and_rejects_non_origin_values() {
+        let mut headers = Headers {
+            referer: Some("https://user:pass@example.com:8443/watch?session=secret".to_owned()),
+            extra: vec![
+                (
+                    "Origin".to_owned(),
+                    "https://example.com/watch?session=secret".to_owned(),
+                ),
+                ("Authorization".to_owned(), "Bearer secret".to_owned()),
+            ],
+            ..Default::default()
+        };
+        assert_eq!(
+            headers.as_field().as_deref(),
+            Some("Referer: https://example.com:8443/\r\n")
+        );
+        headers.extra[0].1 = "https://example.com".to_owned();
+        assert_eq!(
+            headers.subprocess_origin().as_deref(),
+            Some("https://example.com")
+        );
     }
 
     #[test]
@@ -2255,7 +2294,7 @@ mod tests {
             user_agent: Some("agent\r\n".to_owned()),
             ..Headers::default()
         };
-        assert_eq!(tidy.agent().as_deref(), Some("agent"));
+        assert_eq!(tidy.agent(), Some("agent"));
     }
 
     #[test]
@@ -2744,14 +2783,9 @@ mod tests {
         source
     }
 
-    /// The one that decides whether a site works at all.
-    ///
-    /// A CDN that checks a header refuses everything without it. The browser
-    /// watched the player send that header, so ffmpeg has to send it too --
-    /// and this proves the value travels all the way from a request to the
-    /// process, rather than only being formatted correctly on the way past.
+    /// The server requires public Origin metadata to serve the clip.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn a_header_the_site_insists_on_reaches_ffmpeg() {
+    async fn ffmpeg_receives_origin_without_custom_credentials() {
         if which("ffmpeg").is_none() || which("ffprobe").is_none() {
             eprintln!("skipping: ffmpeg/ffprobe not installed");
             return;
@@ -2759,7 +2793,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("snatch-hdr-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let source = build_clip(&dir, 2).await;
-        let port = serve_guarded(source, "x-playback-token: let-me-in").await;
+        let port = serve_guarded(source, "origin: https://watch.example").await;
         let url = format!("http://127.0.0.1:{port}/clip.mp4");
 
         // Without it, the server answers 403 and there is nothing to record.
@@ -2771,15 +2805,16 @@ mod tests {
 
         // The same address, with what the player sent.
         let request = crate::types::DownloadRequest {
-            headers: BTreeMap::from([("X-Playback-Token".to_owned(), "let-me-in".to_owned())]),
+            headers: BTreeMap::from([
+                ("Origin".to_owned(), "https://watch.example".to_owned()),
+                ("X-Playback-Token".to_owned(), "test-token".to_owned()),
+            ]),
             ..crate::types::DownloadRequest::from_url(url.clone())
         };
         let job = Recording::from_request(&request, dir.clone());
-        assert!(
-            job.headers
-                .as_field()
-                .is_some_and(|field| field.contains("X-Playback-Token: let-me-in")),
-            "the header must survive the trip onto the recording"
+        assert_eq!(
+            job.headers.as_field().as_deref(),
+            Some("Origin: https://watch.example\r\n")
         );
 
         let info = probe(&url, &job.headers, None)

@@ -286,6 +286,19 @@ pub async fn sniff(
     let mut request = client
         .get(base.as_str())
         .header(wreq::header::ACCEPT, "text/html,*/*");
+    if options.headers.cookies.is_some()
+        || options.headers.referer.is_some()
+        || !options.headers.extra.is_empty()
+    {
+        let origin = base.origin();
+        request = request.redirect(wreq::redirect::Policy::custom(move |attempt| {
+            if !url::Url::parse(&attempt.uri().to_string()).is_ok_and(|url| url.origin() == origin)
+            {
+                return attempt.error("cannot forward page credentials across origins");
+            }
+            wreq::redirect::Policy::default().redirect(attempt)
+        }));
+    }
     if let Some(cookies) = options.headers.cookies.as_deref() {
         request = request.header(wreq::header::COOKIE, cookies);
     }

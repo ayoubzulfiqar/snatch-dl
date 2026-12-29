@@ -201,26 +201,18 @@ pub async fn resolve(
         // a listing that is only supposed to answer a question.
         .arg("--no-config");
 
-    if let Some(referer) = clean(headers.referer.as_deref()) {
+    if let Some(referer) = headers.subprocess_referer() {
         command
             .arg("--http-header")
             .arg(format!("Referer={referer}"));
     }
-    if let Some(agent) = clean(headers.user_agent.as_deref()) {
+    if let Some(agent) = headers.agent() {
         command
             .arg("--http-header")
             .arg(format!("User-Agent={agent}"));
     }
-    if let Some(cookies) = clean(headers.cookies.as_deref()) {
-        command
-            .arg("--http-header")
-            .arg(format!("Cookie={cookies}"));
-    }
-    for (name, value) in &headers.extra {
-        let (Some(name), Some(value)) = (clean(Some(name)), clean(Some(value))) else {
-            continue;
-        };
-        command.arg("--http-header").arg(format!("{name}={value}"));
+    if let Some(origin) = headers.subprocess_origin() {
+        command.arg("--http-header").arg(format!("Origin={origin}"));
     }
 
     if let Some(proxy) = proxies
@@ -267,18 +259,6 @@ pub async fn resolve(
         bail!("streamlink found nothing being broadcast there");
     }
     Ok(resolved)
-}
-
-/// An argument value safe to pass along. These arrive from a web page.
-///
-/// streamlink takes headers as one `name=value` argument, so a value carrying
-/// a newline could otherwise introduce a second header.
-fn clean(value: Option<&str>) -> Option<&str> {
-    let value = value.map(str::trim).filter(|value| !value.is_empty())?;
-    if value.contains(['\r', '\n', '\0']) || value.len() > 4096 || value.starts_with('-') {
-        return None;
-    }
-    Some(value)
 }
 
 #[cfg(test)]
@@ -372,13 +352,5 @@ mod tests {
         // Not a height: a channel count, and a number with nothing after it.
         assert_eq!(height_of("2ch"), None);
         assert_eq!(height_of("1080"), None);
-    }
-
-    #[test]
-    fn a_header_value_that_could_smuggle_another_one_is_dropped() {
-        assert_eq!(clean(Some(" token ")), Some("token"));
-        assert_eq!(clean(Some("a\r\nX-Evil: b")), None);
-        assert_eq!(clean(Some("-oops")), None);
-        assert_eq!(clean(Some("")), None);
     }
 }
