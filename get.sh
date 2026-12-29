@@ -168,22 +168,15 @@ fetch_file "${ASSET}" "${FILE}" || die "could not download ${ASSET}"
 # whole reason this file exists, so a mismatch stops the install.
 SUMS=$(printf '%s' "${META}" | tr ',' '\n' \
   | sed -n 's/.*"browser_download_url": *"\([^"]*SHA256SUMS\)".*/\1/p' | head -n 1)
-if [ -n "${SUMS}" ] && need sha256sum; then
-  fetch_file "${SUMS}" "${WORK}/SHA256SUMS" || warn "could not fetch SHA256SUMS"
-  if [ -f "${WORK}/SHA256SUMS" ]; then
-    EXPECTED=$(grep " $(basename "${FILE}")\$" "${WORK}/SHA256SUMS" | awk '{print $1}')
-    ACTUAL=$(sha256sum "${FILE}" | awk '{print $1}')
-    # An asset missing from the manifest is as suspicious as a wrong digest;
-    # it used to be reported as verified.
-    [ -n "${EXPECTED}" ] || die "SHA256SUMS has no entry for $(basename "${FILE}") — refusing to install it"
-    if [ "${EXPECTED}" != "${ACTUAL}" ]; then
-      die "checksum mismatch — refusing to install $(basename "${FILE}")"
-    fi
-    info "checksum verified"
-  fi
-else
-  warn "no checksum available; installing unverified"
-fi
+[ -n "${SUMS}" ] || die "the release does not publish SHA256SUMS"
+need sha256sum || die "sha256sum is required to verify the release"
+fetch_file "${SUMS}" "${WORK}/SHA256SUMS" || die "could not fetch SHA256SUMS"
+EXPECTED=$(awk -v name="$(basename "${FILE}")" '$2 == name || $2 == "*" name { print $1 }' "${WORK}/SHA256SUMS")
+[ -n "${EXPECTED}" ] || die "SHA256SUMS has no entry for $(basename "${FILE}")"
+ACTUAL=$(sha256sum "${FILE}") || die "could not calculate the release checksum"
+ACTUAL=${ACTUAL%% *}
+[ "${EXPECTED}" = "${ACTUAL}" ] || die "checksum mismatch — refusing to install $(basename "${FILE}")"
+info "checksum verified"
 
 # ---------------------------------------------------------------------------
 # Install
