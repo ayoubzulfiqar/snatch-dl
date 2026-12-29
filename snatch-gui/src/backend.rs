@@ -420,6 +420,15 @@ impl Backend {
         self.db.scheduled_starts().await
     }
 
+    pub fn jobs_in_progress(&self) -> bool {
+        self.gallery.running_count() > 0
+            || self.video.running_count() > 0
+            || self.wget.running_count() > 0
+            || self.media.outstanding() > 0
+            || self.archives.outstanding() > 0
+            || self.mirrors.running_count() > 0
+    }
+
     /// The torrent engine, or a readable error when it never started.
     pub fn torrents(&self) -> Result<Arc<TorrentEngine>> {
         self.torrents

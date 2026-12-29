@@ -217,6 +217,7 @@ pub struct Ui {
     schedule_refreshing: std::cell::Cell<bool>,
     /// Whether anything has run since the last time the queue was empty.
     queue_was_busy: std::cell::Cell<bool>,
+    finish_dialog: RefCell<Option<adw::AlertDialog>>,
     /// Extractions waiting on a password, so a retry can reuse the job.
     pending_archives: RefCell<std::collections::HashMap<i64, crate::archive::ArchiveJob>>,
     /// Downloads paused until their own start time: gid to Unix time.
@@ -496,6 +497,7 @@ impl Ui {
             settings_dirty: std::cell::Cell::new(false),
             schedule_refreshing: std::cell::Cell::new(false),
             queue_was_busy: std::cell::Cell::new(false),
+            finish_dialog: RefCell::new(None),
             pending_archives: RefCell::new(std::collections::HashMap::new()),
             scheduled_starts: RefCell::new(std::collections::HashMap::new()),
         });
@@ -628,31 +630,29 @@ impl Ui {
         });
     }
 
-    /// Run the finish action once, when everything has stopped.
+    fn has_pending_work(&self) -> bool {
+        self.downloads.summary().pending > 0
+            || self.downloads.has_pending_captures()
+            || self.torrents.summary().pending > 0
+            || self.backend.jobs_in_progress()
+    }
+
+    fn invalidate_finish_action(&self) {
+        self.queue_was_busy.set(true);
+        let dialog = self.finish_dialog.borrow_mut().take();
+        if let Some(dialog) = dialog {
+            dialog.close();
+        }
+    }
+
     fn check_queue_drained(self: &Rc<Self>) {
         let action = self.backend.settings().interface.when_finished;
         if !action.is_action() {
             self.queue_was_busy.set(false);
             return;
         }
-
-        // Paused and scheduled downloads count as unfinished: shutting the
-        // machine down because the user pressed Pause All, or because the
-        // schedule window just closed, is the opposite of "when everything
-        // finishes".
-        let busy = self.downloads.summary().pending > 0
-            || self.torrents.summary().pending > 0
-            || self.backend.gallery.running_count() > 0
-            || self.backend.video.running_count() > 0
-            || self.backend.wget.running_count() > 0
-            || self.backend.media.outstanding() > 0
-            // Suspending the machine part-way through an extraction leaves a
-            // directory of half-written files that looks like a finished one.
-            || self.backend.archives.outstanding() > 0
-            || self.backend.mirrors.running_count() > 0;
-
-        if busy {
-            self.queue_was_busy.set(true);
+        if self.has_pending_work() {
+            self.invalidate_finish_action();
             return;
         }
         // Only fire after something was actually running, so launching Snatch
@@ -695,18 +695,16 @@ impl Ui {
             let cancelled = Rc::clone(&cancelled);
             let weak = Rc::downgrade(self);
             move |_, response| {
-                if response == "cancel" {
-                    cancelled.set(true);
-                    return;
-                }
-                if response == "now"
-                    && let Some(ui) = weak.upgrade()
-                {
-                    cancelled.set(true);
-                    ui.run_power_action(action);
+                cancelled.set(true);
+                if let Some(ui) = weak.upgrade() {
+                    ui.finish_dialog.borrow_mut().take();
+                    if response == "now" {
+                        ui.run_power_action_when_idle(action);
+                    }
                 }
             }
         });
+        *self.finish_dialog.borrow_mut() = Some(dialog.clone());
         dialog.present(Some(&self.window));
 
         let weak = Rc::downgrade(self);
@@ -717,6 +715,29 @@ impl Ui {
             }
             dialog.close();
             if let Some(ui) = weak.upgrade() {
+                ui.run_power_action_when_idle(action);
+            }
+        });
+    }
+
+    fn run_power_action_when_idle(self: &Rc<Self>, action: crate::settings::WhenFinished) {
+        if self.has_pending_work() {
+            return;
+        }
+        let backend = self.backend.clone();
+        let weak = Rc::downgrade(self);
+        glib::spawn_future_local(async move {
+            let aria2 = backend.aria2.clone();
+            let empty = backend
+                .offload(
+                    async move { Ok(aria2.snapshot().await?.iter().all(|job| job.is_finished())) },
+                )
+                .await;
+            if let Some(ui) = weak.upgrade()
+                && matches!(empty, Ok(true))
+                && !ui.has_pending_work()
+                && backend.settings().interface.when_finished == action
+            {
                 ui.run_power_action(action);
             }
         });
@@ -1060,6 +1081,7 @@ impl Ui {
     fn handle(self: &Rc<Self>, event: UiEvent) {
         match event {
             UiEvent::Added { name, kind } => {
+                self.invalidate_finish_action();
                 self.toast(&format!("Added {name}"));
                 // The switch on the Settings page decides. Off, the hand-off
                 // is still announced by the toast, but the window stays where
@@ -1137,6 +1159,9 @@ impl Ui {
                     self.window.close();
                 }
             }
+        }
+        if self.finish_dialog.borrow().is_some() && self.has_pending_work() {
+            self.invalidate_finish_action();
         }
     }
 
@@ -1237,6 +1262,7 @@ impl Ui {
     }
 
     fn submit_download(self: &Rc<Self>, request: DownloadRequest, announce: bool) {
+        self.invalidate_finish_action();
         let name = request.display_name();
         let backend = self.backend.clone();
         let weak = Rc::downgrade(self);

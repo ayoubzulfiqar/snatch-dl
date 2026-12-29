@@ -189,6 +189,13 @@ impl DownloadsPage {
         *self.summary.borrow()
     }
 
+    pub fn has_pending_captures(&self) -> bool {
+        #[cfg(feature = "webview")]
+        return !self.capture_jobs.borrow().is_empty();
+        #[cfg(not(feature = "webview"))]
+        return false;
+    }
+
     /// Reconcile the visible rows with what aria2 reports. aria2 is the single
     /// source of truth; the UI holds no download state of its own.
     pub fn apply(&self, ui: &Rc<Ui>, downloads: &[DownloadStatus]) -> PageSummary {
@@ -514,6 +521,7 @@ impl DownloadsPage {
     /// saves what has been captured, which is why the button reads that way.
     #[cfg(feature = "webview")]
     pub fn capture_started(&self, ui: &Rc<Ui>, id: u64, name: &str) {
+        ui.invalidate_finish_action();
         let mut jobs = self.capture_jobs.borrow_mut();
         let row = jobs.entry(id).or_insert_with(|| {
             let row = JobRow::new("Capturing video");
