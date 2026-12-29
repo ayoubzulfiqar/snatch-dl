@@ -150,6 +150,9 @@ pub struct DownloadRequest {
     /// ffmpeg or yt-dlp sends is what the player sent.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub headers: BTreeMap<String, String>,
+    /// Observed media request headers keyed by the exact candidate URL.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub media_headers: BTreeMap<String, BTreeMap<String, String>>,
     /// HTTP Basic or FTP username for a link that asks for one.
     ///
     /// Deliberately never persisted: it lives on the request only long enough
@@ -326,6 +329,7 @@ impl DownloadRequest {
             referer: None,
             user_agent: None,
             headers: BTreeMap::new(),
+            media_headers: BTreeMap::new(),
             username: None,
             password: None,
             checksum: None,
@@ -349,7 +353,11 @@ impl DownloadRequest {
     /// own to the request Snatch makes, and the connection headers belong to
     /// whoever is making the connection, not to the page that suggested them.
     pub fn extra_headers(&self) -> Vec<(String, String)> {
-        self.headers
+        Self::sanitize_headers(&self.headers)
+    }
+
+    pub(crate) fn sanitize_headers(headers: &BTreeMap<String, String>) -> Vec<(String, String)> {
+        headers
             .iter()
             .filter_map(|(name, value)| {
                 let name = name.trim();

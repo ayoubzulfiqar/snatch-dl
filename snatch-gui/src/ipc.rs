@@ -290,6 +290,10 @@ async fn accept_request(
             config.fallbacks = downloadable(&request.files)
                 .into_iter()
                 .chain(request.streams.iter().cloned())
+                .map(|url| {
+                    let headers = candidate_headers(&request, &url);
+                    (url, headers)
+                })
                 .collect();
             backend
                 .video
@@ -405,6 +409,27 @@ fn stream_headers(request: &DownloadRequest) -> crate::stream::Headers {
     }
 }
 
+fn candidate_headers(request: &DownloadRequest, url: &str) -> crate::stream::Headers {
+    if request.url.trim() == url {
+        return stream_headers(request);
+    }
+    let mut headers = crate::stream::Headers {
+        referer: request
+            .referer
+            .as_deref()
+            .and_then(|value| url::Url::parse(value).ok())
+            .map(|value| value.origin().ascii_serialization())
+            .filter(|origin| origin != "null"),
+        user_agent: request.user_agent.clone(),
+        ..Default::default()
+    };
+    if let Some(observed) = request.media_headers.get(url) {
+        headers.cookies = observed.get("cookie").cloned();
+        headers.extra = DownloadRequest::sanitize_headers(observed);
+    }
+    headers
+}
+
 /// Turn what streamlink resolved into picker rows.
 ///
 /// Every one is a playlist to record, because that is what a broadcast is.
@@ -457,7 +482,6 @@ async fn stream_listing(
 ) -> crate::ytdlp::MediaProbe {
     use crate::ytdlp::FormatSource;
 
-    let headers = stream_headers(request);
     // The proxy a recording of any of these would use. One ffmpeg cannot
     // speak is logged and the probes go without; the rows are still offered.
     let proxy_url = match proxies.resolve_for("stream-probe", crate::network::Engine::Ffmpeg) {
@@ -496,8 +520,16 @@ async fn stream_listing(
     };
 
     let (streams, files) = futures::future::join(
-        crate::stream::describe_all(watched_streams, &headers, proxy_url.as_deref()),
-        crate::stream::describe_all(watched_files, &headers, proxy_url.as_deref()),
+        crate::stream::describe_all(
+            watched_streams,
+            |url| candidate_headers(request, url),
+            proxy_url.as_deref(),
+        ),
+        crate::stream::describe_all(
+            watched_files,
+            |url| candidate_headers(request, url),
+            proxy_url.as_deref(),
+        ),
     )
     .await;
 

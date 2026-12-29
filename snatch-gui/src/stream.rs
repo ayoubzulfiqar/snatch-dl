@@ -761,26 +761,29 @@ pub fn candidates(urls: &[String]) -> Vec<String> {
 
 pub async fn describe_all(
     urls: &[String],
-    headers: &Headers,
+    headers_for: impl Fn(&str) -> Headers,
     proxy_url: Option<&str>,
 ) -> Vec<(String, StreamInfo)> {
     let wanted = candidates(urls);
 
-    let probes = wanted.into_iter().map(|url| async move {
-        match probe(&url, headers, proxy_url).await {
-            Ok(mut info) => {
-                // The manifest outranks ffprobe's silence on both counts.
-                if let Some((live, duration)) = dash_liveness(&url, headers, proxy_url).await {
-                    info.live = Some(live);
-                    if !live && info.duration.is_none() {
-                        info.duration = duration;
+    let probes = wanted.into_iter().map(|url| {
+        let headers = headers_for(&url);
+        async move {
+            match probe(&url, &headers, proxy_url).await {
+                Ok(mut info) => {
+                    // The manifest outranks ffprobe's silence on both counts.
+                    if let Some((live, duration)) = dash_liveness(&url, &headers, proxy_url).await {
+                        info.live = Some(live);
+                        if !live && info.duration.is_none() {
+                            info.duration = duration;
+                        }
                     }
+                    Some((url, info))
                 }
-                Some((url, info))
-            }
-            Err(error) => {
-                log::debug!("ignoring {url}: {error:#}");
-                None
+                Err(error) => {
+                    log::debug!("ignoring {url}: {error:#}");
+                    None
+                }
             }
         }
     });

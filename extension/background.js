@@ -159,8 +159,6 @@ const HEADER_URL_LIMIT = 128;
  * request to one host carries the same access headers, though, so the host's
  * are the right answer for any address on it.
  */
-const originHeaders = new Map();
-const HEADER_ORIGIN_LIMIT = 32;
 
 /** Most manifests worth remembering for one tab. */
 const STREAM_LIMIT = 24;
@@ -487,10 +485,6 @@ function rememberHeaders(url, requestHeaders) {
     return;
   }
   store(mediaHeaders, url, kept, HEADER_URL_LIMIT);
-  const origin = originOf(url);
-  if (origin) {
-    store(originHeaders, origin, kept, HEADER_ORIGIN_LIMIT);
-  }
 }
 
 /** Insert at the end and prune the front, so the map is oldest-first. */
@@ -510,27 +504,9 @@ function originOf(url) {
   }
 }
 
-/**
- * The headers to send with these addresses, merged newest-wins.
- *
- * Merged rather than picked one at a time because the whole set goes on one
- * request: Snatch asks for the master playlist, and ffmpeg follows it to the
- * renditions and segments itself, all with the headers it was given.
- */
-function headersFor(urls) {
-  const merged = {};
-  for (const url of urls) {
-    // This exact address if it was seen, and otherwise whatever else on the
-    // same host was: the access headers are the host's, not the file's.
-    const seen = mediaHeaders.get(url) ?? originHeaders.get(originOf(url));
-    if (!seen) {
-      continue;
-    }
-    for (const [name, value] of Object.entries(seen)) {
-      merged[name] = value;
-    }
-  }
-  return merged;
+/** Use the observed headers for the exact address being requested. */
+function headersFor([url]) {
+  return { ...mediaHeaders.get(url) };
 }
 
 function remember(store, tabId, url, limit) {
@@ -1084,7 +1060,7 @@ async function hijack(item) {
       // The headers the browser's own request carried. A link behind a login
       // is refused without them, and that is exactly the download somebody
       // most wants a manager for.
-      headers: headersFor([url, item.url]),
+      headers: headersFor([url]),
       mime: item.mime || hint.mime,
       size: item.totalBytes > 0 ? item.totalBytes : hint.size
     });
@@ -1389,15 +1365,7 @@ async function attachAccess(payload, pageUrl, mediaUrls) {
   if (cookies) {
     payload.cookies = cookies;
   }
-  // Only the headers of the host the player is on, not of every host the
-  // tab touched. The set goes on every request Snatch makes for this page,
-  // so a token seen on one CDN would otherwise be presented to the page,
-  // to another CDN, and to whatever advert happened to load alongside.
-  const urls = mediaUrls || [];
-  const primary = urls.length > 0 ? originOf(urls[0]) : "";
-  const observed = headersFor(urls.filter((url) => originOf(url) === primary));
-  // Already sent above, and a duplicate is how a request ends up with two
-  // Referers and is refused by a server that reads the second one.
+  const observed = headersFor([pageUrl]);
   delete observed.referer;
   delete observed["user-agent"];
   if (!cookies && observed.cookie) {
@@ -1406,6 +1374,23 @@ async function attachAccess(payload, pageUrl, mediaUrls) {
   delete observed.cookie;
   if (Object.keys(observed).length > 0) {
     payload.headers = observed;
+  }
+
+  const candidates = [...new Set(mediaUrls || [])]
+    .filter(url => url !== pageUrl && isHijackable(url))
+    .slice(0, 8);
+  const scoped = await Promise.all(candidates.map(async url => {
+    const headers = headersFor([url]);
+    const cookie = headers.cookie || await cookieHeader(url, pageUrl);
+    delete headers.referer;
+    delete headers["user-agent"];
+    if (cookie) {
+      headers.cookie = cookie;
+    }
+    return [url, headers];
+  }));
+  if (scoped.length > 0) {
+    payload.media_headers = Object.fromEntries(scoped);
   }
 }
 

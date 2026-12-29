@@ -294,7 +294,7 @@ pub struct VideoConfig {
     /// never has to know is how to read an HLS playlist or fetch an `.mp4`,
     /// and the browser watched the page load one of those. So a failure ends
     /// with the file arriving rather than with a message about extraction.
-    pub fallbacks: Vec<String>,
+    pub fallbacks: Vec<(String, crate::stream::Headers)>,
 }
 
 impl VideoConfig {
@@ -740,10 +740,10 @@ impl VideoEngine {
             "video job {job_id}: yt-dlp failed ({refused:#}); recording what the page loaded"
         );
 
-        for address in &config.fallbacks {
+        for (address, headers) in &config.fallbacks {
             let mut recording =
                 crate::stream::Recording::new(address.clone(), config.destination.clone());
-            recording.headers = config.headers.clone();
+            recording.headers = headers.clone();
             // Nothing sends a control here: this path has no stop button of
             // its own, and dropping the sender would end the recording at
             // once. Held for as long as the recording runs instead.
