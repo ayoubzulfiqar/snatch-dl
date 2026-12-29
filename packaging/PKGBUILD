@@ -1,6 +1,6 @@
 # Maintainer: Ayoub Zulfiqar <contact@ayoubzulfiqar.com>
 pkgname=snatch-dl
-pkgver=4.18.0
+pkgver=4.18.1
 pkgrel=1
 pkgdesc="Download manager for Linux: aria2, BitTorrent, yt-dlp and gallery-dl behind one GTK4 window"
 arch=('x86_64')
@@ -34,14 +34,12 @@ prepare() {
 
 build() {
   cd "${startdir}"
-  export RUSTUP_TOOLCHAIN=stable
   export CARGO_TARGET_DIR=target
   cargo build --frozen --release
 }
 
 check() {
   cd "${startdir}"
-  export RUSTUP_TOOLCHAIN=stable
   export CARGO_TARGET_DIR=target
   cargo test --frozen --release --workspace
 }

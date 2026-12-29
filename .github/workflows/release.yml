@@ -57,7 +57,7 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1
         with:
-          toolchain: stable
+          toolchain: 1.101.0
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
       - name: Install packagers
@@ -96,6 +96,7 @@ jobs:
         with:
           name: linux-packages
           path: dist/*
+          if-no-files-found: error
 
   # ---------------------------------------------------------------------
   # A portable tarball for every other distribution, plus the Arch PKGBUILD.
@@ -117,7 +118,7 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1
         with:
-          toolchain: stable
+          toolchain: 1.101.0
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
       - name: Build
@@ -156,6 +157,7 @@ jobs:
         with:
           name: portable-tarball
           path: dist/*
+          if-no-files-found: error
 
   # ---------------------------------------------------------------------
   # Arch: build inside an Arch container so makepkg and the real dependency
@@ -173,7 +175,7 @@ jobs:
 
       - name: Install dependencies
         run: |
-          pacman -Syu --noconfirm --needed rust gtk4 libadwaita git sudo cmake clang webkitgtk-6.0
+          pacman -Syu --noconfirm --needed rustup gtk4 libadwaita git sudo cmake clang webkitgtk-6.0
 
       - name: Build with makepkg
         run: |
@@ -184,6 +186,7 @@ jobs:
           # makepkg refuses to run as root.
           useradd -m builder
           chown -R builder:builder .
+          sudo -u builder rustup toolchain install 1.101.0 --profile minimal
           sudo -u builder makepkg -f --nodeps --noconfirm
           mkdir package-smoke
           bsdtar -xf ./*.pkg.tar.zst -C package-smoke
@@ -196,6 +199,7 @@ jobs:
         with:
           name: arch-package
           path: "*.pkg.tar.zst"
+          if-no-files-found: error
 
   # ---------------------------------------------------------------------
   # Ready-to-load extension builds, so nobody has to dig one out of
@@ -243,6 +247,7 @@ jobs:
         with:
           name: extension-zips
           path: dist/*
+          if-no-files-found: error
 
   publish:
     name: Attach to the release
@@ -274,3 +279,4 @@ jobs:
         with:
           files: release/*
           generate_release_notes: true
+          fail_on_unmatched_files: true
