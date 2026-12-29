@@ -761,7 +761,7 @@ async fn dash_liveness(
     }
     let xml = std::str::from_utf8(&body).ok()?;
 
-    let mpd = dash_mpd::parse(xml)
+    let mpd = dash_mpd_core::parse(xml)
         .map_err(|error| log::debug!("{url} is not a manifest we can read: {error}"))
         .ok()?;
     let live = mpd.mpdtype.as_deref() == Some("dynamic");
