@@ -18,6 +18,8 @@
 
 use std::collections::HashMap;
 use std::fmt;
+use std::io::{Read, Write};
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::RwLock;
 use std::time::{Duration, Instant};
@@ -229,8 +231,7 @@ impl ProxyEndpoint {
         if raw.is_empty() {
             bail!("the proxy URL is empty");
         }
-        let parsed =
-            url::Url::parse(raw).with_context(|| format!("'{raw}' is not a valid proxy URL"))?;
+        let parsed = url::Url::parse(raw).context("the proxy URL is invalid")?;
 
         let scheme = ProxyScheme::parse(parsed.scheme())?;
         let host = parsed
@@ -421,7 +422,7 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 impl ProxyManager {
     /// Load the proxy table, tolerating a missing or corrupt file.
     pub fn load(path: PathBuf) -> Self {
-        let persisted = match std::fs::read(&path) {
+        let persisted = match read_private(&path) {
             Ok(bytes) => match serde_json::from_slice::<PersistedState>(&bytes) {
                 Ok(state) => state,
                 Err(error) => {
@@ -755,12 +756,34 @@ fn write_atomically(path: &Path, bytes: &[u8]) -> Result<()> {
     std::fs::create_dir_all(parent)
         .with_context(|| format!("could not create {}", parent.display()))?;
 
-    let temporary = path.with_extension("json.tmp");
-    std::fs::write(&temporary, bytes)
-        .with_context(|| format!("could not write {}", temporary.display()))?;
-    std::fs::rename(&temporary, path)
+    let mut temporary = tempfile::NamedTempFile::new_in(parent)
+        .with_context(|| format!("could not stage {}", path.display()))?;
+    temporary.write_all(bytes)?;
+    temporary.as_file().sync_all()?;
+    temporary
+        .persist(path)
         .with_context(|| format!("could not replace {}", path.display()))?;
     Ok(())
+}
+
+fn read_private(path: &Path) -> std::io::Result<Vec<u8>> {
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "proxy data is not a regular file",
+        ));
+    }
+    if metadata.permissions().mode() & 0o777 != 0o600 {
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    }
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)?;
+    Ok(bytes)
 }
 
 #[cfg(test)]
