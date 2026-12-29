@@ -338,9 +338,8 @@ pub fn now_unix() -> i64 {
 /// When the local clock will next read `target` minutes past midnight.
 ///
 /// Takes the current time as both an epoch second and the local minute of day
-/// it corresponds to, which keeps the arithmetic pure and testable while
-/// leaving the timezone lookup to the caller — the UI already has glib's
-/// local clock and this module deliberately does not depend on GTK.
+/// it corresponds to, so callers can obtain the local clock separately
+/// from this arithmetic.
 ///
 /// A time that has already passed today means tomorrow, which is what a bare
 /// `HH:MM` is understood to mean everywhere else.

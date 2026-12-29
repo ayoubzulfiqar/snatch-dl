@@ -292,8 +292,7 @@ pub async fn sniff(
     {
         let origin = base.origin();
         request = request.redirect(wreq::redirect::Policy::custom(move |attempt| {
-            if !url::Url::parse(&attempt.uri().to_string()).is_ok_and(|url| url.origin() == origin)
-            {
+            if !url::Url::parse(&attempt.uri.to_string()).is_ok_and(|url| url.origin() == origin) {
                 return attempt.error("cannot forward page credentials across origins");
             }
             wreq::redirect::Policy::default().redirect(attempt)
