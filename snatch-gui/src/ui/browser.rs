@@ -414,6 +414,15 @@ impl BrowserPage {
                     }
                 }
             }
+            if let super::mse::Update::Failed { ms, ref error } = update
+                && let Some(id) = page.capture_id_for(&mse, ms)
+            {
+                if let Some(ui) = page.ui.borrow().as_ref().and_then(Weak::upgrade) {
+                    ui.toast(error);
+                }
+                page.save_capture(id);
+                return;
+            }
             // A growing armed stream feeds the task that shows it on the
             // Downloads page, wherever its tab is -- a background tab's capture
             // must keep counting up too.

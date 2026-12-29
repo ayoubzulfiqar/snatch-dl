@@ -18,10 +18,12 @@
 //! commoner player that assembles clear media itself.
 
 use std::collections::BTreeMap;
-use std::fs::File;
+use std::fs::{DirBuilder, OpenOptions};
 use std::io::Write;
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::{Arc, OnceLock};
 
 use anyhow::{Context, Result, bail};
 use base64::Engine;
@@ -97,21 +99,114 @@ type Frame = String;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Update {
     /// A capturable stream appeared or grew; total bytes seen for it so far.
-    Present { ms: i64, bytes: u64 },
+    Present {
+        ms: i64,
+        bytes: u64,
+    },
     /// The stream signalled its own end.
-    Ended { ms: i64 },
+    Ended {
+        ms: i64,
+    },
+    Failed {
+        ms: i64,
+        error: String,
+    },
     /// The page answered an arming; `false` means it found nothing to arm.
-    Armed { ms: i64, ok: bool },
+    Armed {
+        ms: i64,
+        ok: bool,
+    },
     /// Nothing the UI needs to act on.
     Quiet,
 }
 
-/// One track being written to disk.
-struct Track {
-    /// Opened on the first chunk, so a track that is announced but never fed
-    /// leaves no empty file behind.
-    file: Option<File>,
+const MAX_MESSAGE: usize = 6 * 1024 * 1024;
+const MAX_SOURCES: usize = 24;
+const MAX_TRACKS_PER_SOURCE: usize = 16;
+const MAX_CAPTURE_BYTES: u64 = 32 * 1024 * 1024 * 1024;
+const MAX_QUEUED_CHUNKS: usize = 64;
+
+struct CaptureDirectory(PathBuf);
+
+impl Drop for CaptureDirectory {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+struct CaptureOutput {
     path: PathBuf,
+    directory: Arc<CaptureDirectory>,
+    error: OnceLock<String>,
+}
+
+impl CaptureOutput {
+    fn append(&self, bytes: &[u8]) -> std::io::Result<()> {
+        DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&self.directory.0)?;
+        OpenOptions::new()
+            .append(true)
+            .create(true)
+            .mode(0o600)
+            .open(&self.path)?
+            .write_all(bytes)
+    }
+}
+
+impl Drop for CaptureOutput {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+enum WriteCommand {
+    Chunk(Arc<CaptureOutput>, Vec<u8>),
+    Flush(tokio::sync::oneshot::Sender<()>),
+}
+
+fn writer() -> Result<&'static async_channel::Sender<WriteCommand>> {
+    static WRITER: OnceLock<Option<async_channel::Sender<WriteCommand>>> = OnceLock::new();
+    WRITER
+        .get_or_init(|| {
+            let (sender, receiver) = async_channel::bounded(MAX_QUEUED_CHUNKS);
+            std::thread::Builder::new()
+                .name("snatch-capture-writer".to_owned())
+                .spawn(move || {
+                    while let Ok(command) = receiver.recv_blocking() {
+                        match command {
+                            WriteCommand::Chunk(output, bytes) => {
+                                if output.error.get().is_none()
+                                    && let Err(error) = output.append(&bytes)
+                                {
+                                    let _ = output.error.set(error.to_string());
+                                }
+                            }
+                            WriteCommand::Flush(done) => {
+                                let _ = done.send(());
+                            }
+                        }
+                    }
+                })
+                .ok()?;
+            Some(sender)
+        })
+        .as_ref()
+        .context("the capture writer could not start")
+}
+
+async fn flush_writes() -> Result<()> {
+    let (done, flushed) = tokio::sync::oneshot::channel();
+    writer()?
+        .send(WriteCommand::Flush(done))
+        .await
+        .context("the capture writer stopped")?;
+    flushed.await.context("the capture writer did not finish")
+}
+
+struct Track {
+    output: Option<Arc<CaptureOutput>>,
     mime: String,
     bytes: u64,
 }
@@ -134,7 +229,7 @@ struct Source {
 /// capture belongs to the tab whose message handler owns this, and ids never
 /// cross between tabs because each tab has an engine of its own.
 pub struct MseCapture {
-    dir: PathBuf,
+    dir: Arc<CaptureDirectory>,
     sources: BTreeMap<i64, Source>,
     tracks: BTreeMap<i64, Track>,
     /// `(frame, the id the page uses)` -> the local id used everywhere here.
@@ -150,7 +245,7 @@ impl MseCapture {
     /// A capture area for one tab. The directory is created on first write.
     pub fn new(dir: PathBuf) -> Self {
         Self {
-            dir,
+            dir: Arc::new(CaptureDirectory(dir)),
             sources: BTreeMap::new(),
             tracks: BTreeMap::new(),
             source_ids: BTreeMap::new(),
@@ -162,17 +257,23 @@ impl MseCapture {
     }
 
     /// The local id of a source the page named, minted on first sight.
-    fn source_id(&mut self, frame: &str, ms: i64) -> i64 {
+    fn source_id(&mut self, frame: &str, ms: i64) -> Option<i64> {
         let key = (frame.to_owned(), ms);
         if let Some(local) = self.source_ids.get(&key) {
-            return *local;
+            return Some(*local);
+        }
+        if frame.len() > 128 {
+            return None;
+        }
+        self.forget_stale_sources();
+        if self.sources.len() >= MAX_SOURCES {
+            return None;
         }
         let local = self.next_source;
         self.next_source += 1;
         self.source_ids.insert(key.clone(), local);
         self.remote_sources.insert(local, key);
-        self.forget_stale_sources();
-        local
+        Some(local)
     }
 
     /// Keep the table of unarmed sources bounded.
@@ -182,8 +283,7 @@ impl MseCapture {
     /// by the hundred and the finds dialog listed every one of them. The
     /// oldest unarmed ones go; an armed source is a capture and stays.
     fn forget_stale_sources(&mut self) {
-        const MOST_SOURCES: usize = 24;
-        while self.sources.len() > MOST_SOURCES {
+        while self.sources.len() >= MAX_SOURCES {
             let Some(oldest) = self
                 .sources
                 .iter()
@@ -284,9 +384,7 @@ impl MseCapture {
     /// in flight when the reader navigates still finishes (the inode outlives
     /// the name on Linux).
     pub fn reset(&mut self) {
-        if self.dir.exists() {
-            let _ = std::fs::remove_dir_all(&self.dir);
-        }
+        self.dir = Arc::new(CaptureDirectory(save_dir()));
         self.sources.clear();
         self.tracks.clear();
         self.source_ids.clear();
@@ -302,6 +400,9 @@ impl MseCapture {
     /// message, or a write that fails, is logged and swallowed: a capture
     /// going wrong must never disturb the page it came from.
     pub fn handle(&mut self, raw: &str) -> Update {
+        if raw.len() > MAX_MESSAGE {
+            return Update::Quiet;
+        }
         let message: Message = match serde_json::from_str(raw) {
             Ok(message) => message,
             Err(error) => {
@@ -316,7 +417,9 @@ impl MseCapture {
                 None => Update::Quiet,
             },
             Message::Open { f, ms } => {
-                let ms = self.source_id(&f, ms);
+                let Some(ms) = self.source_id(&f, ms) else {
+                    return Update::Quiet;
+                };
                 self.sources.entry(ms).or_insert_with(|| Source {
                     tracks: Vec::new(),
                     armed: false,
@@ -326,8 +429,21 @@ impl MseCapture {
                 Update::Present { ms, bytes: 0 }
             }
             Message::Track { f, ms, sb, mime } => {
-                let ms = self.source_id(&f, ms);
+                let Some(ms) = self.source_id(&f, ms) else {
+                    return Update::Quiet;
+                };
+                if mime.len() > 512
+                    || self
+                        .sources
+                        .get(&ms)
+                        .is_some_and(|source| source.tracks.len() >= MAX_TRACKS_PER_SOURCE)
+                {
+                    return Update::Quiet;
+                }
                 let sb = self.track_id(&f, sb);
+                if self.source_of(sb).is_some_and(|source| source != ms) {
+                    return Update::Quiet;
+                }
                 self.sources.entry(ms).or_insert_with(|| Source {
                     tracks: Vec::new(),
                     armed: false,
@@ -340,8 +456,7 @@ impl MseCapture {
                     source.tracks.push(sb);
                 }
                 self.tracks.entry(sb).or_insert_with(|| Track {
-                    file: None,
-                    path: PathBuf::new(),
+                    output: None,
                     mime,
                     bytes: 0,
                 });
@@ -375,15 +490,17 @@ impl MseCapture {
                 let paused = source.paused;
                 // Paused: let the chunk go by unwritten, so the file skips what
                 // played while paused instead of stitching a gap into it.
-                if !paused {
-                    self.write(sb, &b64);
-                }
-                match ms {
-                    Some(ms) => Update::Present {
+                let Some(ms) = ms else { return Update::Quiet };
+                if !paused && let Err(error) = self.write(ms, sb, &b64) {
+                    self.set_paused(ms, true);
+                    return Update::Failed {
                         ms,
-                        bytes: self.bytes(ms),
-                    },
-                    None => Update::Quiet,
+                        error: format!("{error:#}"),
+                    };
+                }
+                Update::Present {
+                    ms,
+                    bytes: self.bytes(ms),
                 }
             }
             Message::End { f, ms } => match self.source_ids.get(&(f, ms)) {
@@ -401,63 +518,33 @@ impl MseCapture {
             .map(|(ms, _)| *ms)
     }
 
-    /// Decode a chunk and append it to its track's file, opening it if needed.
-    fn write(&mut self, sb: i64, b64: &str) {
-        // The track first, the decode second: a chunk for a track that was
-        // never opened is dropped before any work is done on it.
-        if !self.tracks.contains_key(&sb) {
-            return;
+    fn write(&mut self, source: i64, track: i64, b64: &str) -> Result<()> {
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(b64)
+            .context("invalid capture chunk")?;
+        if self.bytes(source).saturating_add(bytes.len() as u64) > MAX_CAPTURE_BYTES {
+            bail!("the capture reached its disk limit");
         }
-        let bytes = match base64::engine::general_purpose::STANDARD.decode(b64) {
-            Ok(bytes) => bytes,
-            Err(error) => {
-                log::debug!("mse: undecodable chunk for track {sb} ({error})");
-                return;
-            }
-        };
-        let Some(track) = self.tracks.get_mut(&sb) else {
-            return;
-        };
-        // First chunk: give the track a real file now that there is something
-        // to put in it.
-        if track.file.is_none() {
-            if let Err(error) = std::fs::create_dir_all(&self.dir) {
-                log::warn!("mse: cannot create {}: {error}", self.dir.display());
-                return;
-            }
-            let path = self.dir.join(format!("track-{sb}.bin"));
-            match File::create(&path) {
-                Ok(file) => {
-                    track.file = Some(file);
-                    track.path = path;
-                }
-                Err(error) => {
-                    log::warn!("mse: cannot open a capture file: {error}");
-                    return;
-                }
-            }
-        }
-        if let Some(file) = track.file.as_mut()
-            && let Err(error) = file.write_all(&bytes)
-        {
-            log::warn!("mse: a capture write failed: {error}");
-            return;
-        }
-        track.bytes += bytes.len() as u64;
-    }
-
-    /// The tracks of a MediaSource that actually have bytes on disk, in the
-    /// order they were added.
-    fn written_tracks(&self, ms: i64) -> Vec<&Track> {
-        let Some(source) = self.sources.get(&ms) else {
-            return Vec::new();
-        };
-        source
+        let track_data = self
             .tracks
-            .iter()
-            .filter_map(|sb| self.tracks.get(sb))
-            .filter(|track| track.bytes > 0 && !track.path.as_os_str().is_empty())
-            .collect()
+            .get_mut(&track)
+            .context("unknown capture track")?;
+        let output = track_data.output.get_or_insert_with(|| {
+            Arc::new(CaptureOutput {
+                path: self.dir.0.join(format!("track-{track}.bin")),
+                directory: self.dir.clone(),
+                error: OnceLock::new(),
+            })
+        });
+        if let Some(error) = output.error.get() {
+            bail!("could not write the capture: {error}");
+        }
+        let length = bytes.len() as u64;
+        writer()?
+            .try_send(WriteCommand::Chunk(output.clone(), bytes))
+            .map_err(|_| anyhow::anyhow!("the capture writer could not keep up"))?;
+        track_data.bytes += length;
+        Ok(())
     }
 
     /// The container a set of tracks should be muxed into.
@@ -480,79 +567,42 @@ impl MseCapture {
         self.sources.keys().copied().collect()
     }
 
-    /// What it would take to save a MediaSource's capture.
-    ///
-    /// Everything the mux needs, owned, so the caller can run ffmpeg without
-    /// holding a borrow of the capture across the await -- the tracks keep
-    /// growing while it runs, and a partial live capture muxes fine because
-    /// the files are always a valid prefix.
-    ///
-    /// The files stay owned by this engine: the plan reads them where they
-    /// lie, so this is only safe while the engine is alive. Use `detach` for a
-    /// capture that must outlive its tab.
-    pub fn plan(&self, ms: i64) -> Option<SavePlan> {
-        let tracks = self.written_tracks(ms);
-        if tracks.is_empty() {
+    /// Take ownership of captured tracks without waiting for disk I/O.
+    fn plan(&self, ms: i64) -> Option<SavePlan> {
+        let tracks: Vec<_> = self
+            .sources
+            .get(&ms)?
+            .tracks
+            .iter()
+            .filter_map(|id| self.tracks.get(id))
+            .filter(|track| track.bytes > 0)
+            .collect();
+        let outputs: Vec<_> = tracks
+            .iter()
+            .filter_map(|track| track.output.clone())
+            .collect();
+        if outputs.is_empty() {
             return None;
         }
         Some(SavePlan {
-            inputs: tracks.iter().map(|track| track.path.clone()).collect(),
+            inputs: outputs.iter().map(|output| output.path.clone()).collect(),
             container: Self::container_for(&tracks),
-            owned_dir: None,
+            outputs,
         })
     }
 
-    /// Stop following a MediaSource and take its captured tracks out into a
-    /// self-contained plan.
-    ///
-    /// This is how a capture ends. Its files are moved to a directory the plan
-    /// owns, apart from this engine's, so resetting or dropping the engine --
-    /// which happens the instant a tab navigates, crashes or closes -- cannot
-    /// delete a capture that is on its way to a file. The source is then
-    /// forgotten, so any later chunk the page sends for it is ignored: that is
-    /// what stops a live capture.
-    ///
-    /// `None` when nothing was captured, but the source is forgotten either
-    /// way, so a stop always stops.
     pub fn detach(&mut self, ms: i64) -> Option<SavePlan> {
-        // What there is to save, gathered before the source is forgotten. This
-        // is the same plan a live save would make; `detach` then moves its
-        // files somewhere the engine can no longer reach.
         let plan = self.plan(ms);
-        // Forget the source and its tracks whether or not anything was
-        // captured, so it stops being followed: a later chunk for a source
-        // that is gone is ignored, which is what stops a live capture.
         if let Some(source) = self.sources.remove(&ms) {
             for sb in source.tracks {
                 self.tracks.remove(&sb);
+                self.track_ids.retain(|_, id| *id != sb);
             }
         }
-        let mut plan = plan?;
-
-        // A directory the plan owns, so this engine resetting or dropping
-        // leaves the files being saved alone. If even a temp directory cannot
-        // be made, the plan keeps the originals -- a save that might race the
-        // reset, which is far better than refusing to save at all.
-        let owned = save_dir();
-        if std::fs::create_dir_all(&owned).is_ok() {
-            let mut moved = Vec::with_capacity(plan.inputs.len());
-            for (index, path) in plan.inputs.iter().enumerate() {
-                // A rename is free within a filesystem; a copy covers the rare
-                // cross-device case; if both fail the original path is kept.
-                let dest = owned.join(format!("track-{index}.bin"));
-                let out = match std::fs::rename(path, &dest) {
-                    Ok(()) => dest,
-                    Err(_) => match std::fs::copy(path, &dest) {
-                        Ok(_) => dest,
-                        Err(_) => path.clone(),
-                    },
-                };
-                moved.push(out);
-            }
-            plan.inputs = moved;
-            plan.owned_dir = Some(owned);
+        if let Some(key) = self.remote_sources.remove(&ms) {
+            self.source_ids.remove(&key);
         }
-        Some(plan)
+        plan
     }
 }
 
@@ -609,10 +659,7 @@ fn save_dir() -> PathBuf {
 pub struct SavePlan {
     inputs: Vec<PathBuf>,
     container: &'static str,
-    /// A directory this plan owns and must clean up, set when the files were
-    /// moved out of a capture engine by `detach`. `None` when the files still
-    /// belong to a live engine (from `plan`), which cleans up after itself.
-    owned_dir: Option<PathBuf>,
+    outputs: Vec<Arc<CaptureOutput>>,
 }
 
 impl SavePlan {
@@ -622,6 +669,10 @@ impl SavePlan {
     /// an input and the streams are copied into one container without
     /// re-encoding.
     pub async fn mux(&self, dest: &Path, stem: &str) -> Result<PathBuf> {
+        flush_writes().await?;
+        if let Some(error) = self.outputs.iter().find_map(|output| output.error.get()) {
+            bail!("the capture could not be written in full: {error}");
+        }
         std::fs::create_dir_all(dest)
             .with_context(|| format!("could not create {}", dest.display()))?;
         let staging = crate::output::stage(dest)?;
@@ -719,28 +770,6 @@ impl SavePlan {
     }
 }
 
-impl Drop for MseCapture {
-    /// A capture that was never saved leaves nothing behind.
-    fn drop(&mut self) {
-        if self.dir.exists() {
-            let _ = std::fs::remove_dir_all(&self.dir);
-        }
-    }
-}
-
-impl Drop for SavePlan {
-    /// A detached plan owns its files, so it deletes them once the mux that
-    /// read them is done -- which is when the plan is dropped. A plan from
-    /// `plan` owns nothing and touches nothing here.
-    fn drop(&mut self) {
-        if let Some(dir) = &self.owned_dir
-            && dir.exists()
-        {
-            let _ = std::fs::remove_dir_all(dir);
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -766,8 +795,8 @@ mod tests {
         assert_eq!(capture.bytes(1), 4096);
     }
 
-    #[test]
-    fn armed_data_is_written_and_counted() {
+    #[tokio::test]
+    async fn armed_data_is_written_and_counted() {
         let dir = scratch("data");
         let mut capture = MseCapture::new(dir.clone());
         capture.handle(r#"{"t":"open","ms":1}"#);
@@ -777,6 +806,7 @@ mod tests {
         let update = capture.handle(r#"{"t":"data","sb":1,"b64":"aGVsbG8="}"#);
         assert_eq!(update, Update::Present { ms: 1, bytes: 5 });
         assert_eq!(capture.bytes(1), 5);
+        flush_writes().await.unwrap();
         let written = std::fs::read(dir.join("track-1.bin")).expect("the chunk was written");
         assert_eq!(written, b"hello");
     }
@@ -791,14 +821,12 @@ mod tests {
     #[test]
     fn the_container_follows_the_tracks() {
         let webm = Track {
-            file: None,
-            path: PathBuf::from("x"),
+            output: None,
             mime: "video/webm; codecs=\"vp9\"".to_owned(),
             bytes: 1,
         };
         let mp4 = Track {
-            file: None,
-            path: PathBuf::from("y"),
+            output: None,
             mime: "video/mp4; codecs=\"avc1\"".to_owned(),
             bytes: 1,
         };
@@ -890,8 +918,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    #[test]
-    fn reset_forgets_streams_and_files() {
+    #[tokio::test]
+    async fn reset_forgets_streams_and_files() {
         let dir = scratch("reset");
         let mut capture = MseCapture::new(dir.clone());
         capture.handle(r#"{"t":"open","ms":1}"#);
@@ -899,6 +927,7 @@ mod tests {
         capture.arm(1);
         capture.handle(r#"{"t":"data","sb":1,"b64":"aGVsbG8="}"#);
         assert!(capture.is_armed(1));
+        flush_writes().await.unwrap();
         assert!(dir.exists());
 
         capture.reset();
@@ -912,8 +941,8 @@ mod tests {
         assert!(!capture.is_armed(1));
     }
 
-    #[test]
-    fn a_detached_capture_survives_the_engine_resetting() {
+    #[tokio::test]
+    async fn a_detached_capture_survives_the_engine_resetting() {
         let dir = scratch("detach");
         let mut capture = MseCapture::new(dir.clone());
         capture.handle(r#"{"t":"open","ms":1}"#);
@@ -935,6 +964,7 @@ mod tests {
         // save is running.
         let input = plan.inputs.first().cloned().expect("an input file");
         capture.reset();
+        flush_writes().await.unwrap();
         assert!(input.exists(), "the detached file survives a reset");
         assert_eq!(std::fs::read(&input).unwrap(), b"hello");
         drop(capture);
@@ -950,8 +980,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    #[test]
-    fn a_paused_capture_drops_chunks_until_it_resumes() {
+    #[tokio::test]
+    async fn a_paused_capture_drops_chunks_until_it_resumes() {
         let dir = scratch("pause");
         let mut capture = MseCapture::new(dir.clone());
         capture.handle(r#"{"t":"open","ms":1}"#);
@@ -969,6 +999,7 @@ mod tests {
         assert!(capture.set_paused(1, false));
         capture.handle(r#"{"t":"data","sb":1,"b64":"ISEh"}"#); // "!!!"
         assert_eq!(capture.bytes(1), 8);
+        flush_writes().await.unwrap();
         // What is on disk is the kept chunks only, with the paused one missing.
         assert_eq!(std::fs::read(dir.join("track-1.bin")).unwrap(), b"hello!!!");
         let _ = std::fs::remove_dir_all(&dir);
