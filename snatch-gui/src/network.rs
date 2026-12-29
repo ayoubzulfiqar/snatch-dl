@@ -94,12 +94,19 @@ impl ProxyScheme {
     pub fn engines(self) -> &'static [Engine] {
         match self {
             // aria2 speaks HTTP proxies; librqbit does not.
-            ProxyScheme::Http | ProxyScheme::Https => &[
+            ProxyScheme::Http => &[
                 Engine::Aria2,
                 Engine::Http,
                 Engine::Subprocess,
                 Engine::Wget,
                 Engine::Ffmpeg,
+            ],
+            // libavformat reads HTTP proxy URLs only.
+            ProxyScheme::Https => &[
+                Engine::Aria2,
+                Engine::Http,
+                Engine::Subprocess,
+                Engine::Wget,
             ],
             // librqbit speaks SOCKS5; aria2 has no SOCKS support whatsoever.
             ProxyScheme::Socks5 => &[Engine::Torrent, Engine::Http, Engine::Subprocess],

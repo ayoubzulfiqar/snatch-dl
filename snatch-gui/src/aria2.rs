@@ -228,6 +228,19 @@ impl Aria2Client {
     ) -> Result<String> {
         request.validate()?;
 
+        if !request.mirrors.is_empty()
+            && (request.cookies.is_some()
+                || request.credentials().is_some()
+                || !request.headers.is_empty())
+        {
+            let origin = url::Url::parse(request.url.trim())?.origin();
+            if request.mirrors.iter().any(|url| {
+                !url::Url::parse(url.trim()).is_ok_and(|mirror| mirror.origin() == origin)
+            }) {
+                bail!("a download with browser credentials cannot use mirrors on other origins");
+            }
+        }
+
         let mut options = Map::new();
         let chosen_name = request.sanitized_filename();
 

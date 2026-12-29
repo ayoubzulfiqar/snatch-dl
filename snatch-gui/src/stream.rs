@@ -158,9 +158,6 @@ impl Headers {
         if let Some(referer) = clean(self.referer.as_deref()) {
             lines.push_str(&format!("Referer: {referer}\r\n"));
         }
-        if let Some(cookies) = clean(self.cookies.as_deref()) {
-            lines.push_str(&format!("Cookie: {cookies}\r\n"));
-        }
         // Named above, so a site that sent both does not get it twice.
         for (name, value) in &self.extra {
             let lowered = name.to_ascii_lowercase();
@@ -173,6 +170,30 @@ impl Headers {
             lines.push_str(&format!("{name}: {value}\r\n"));
         }
         if lines.is_empty() { None } else { Some(lines) }
+    }
+
+    fn scoped_cookies(&self, url: &str) -> Option<String> {
+        let url = url::Url::parse(url).ok()?;
+        if !matches!(url.scheme(), "http" | "https") {
+            return None;
+        }
+        let host = url.host_str()?;
+        let secure = if url.scheme() == "https" {
+            "; Secure"
+        } else {
+            ""
+        };
+        let cookies: Vec<_> = clean(self.cookies.as_deref())?
+            .split(';')
+            .map(str::trim)
+            .filter(|cookie| {
+                cookie
+                    .split_once('=')
+                    .is_some_and(|(name, _)| !name.is_empty())
+            })
+            .map(|cookie| format!("{cookie}; path=/; domain={host}{secure}"))
+            .collect();
+        (!cookies.is_empty()).then(|| cookies.join("\n"))
     }
 
     fn agent(&self) -> Option<String> {
@@ -540,7 +561,7 @@ pub async fn probe(url: &str, headers: &Headers, proxy_url: Option<&str>) -> Res
         // Which streams belong to which variant, so a quality is recorded
         // with its own sound rather than another variant's.
         .arg("-show_programs");
-    apply_headers(&mut command, headers);
+    apply_headers(&mut command, url, headers);
     apply_hls_tolerance(&mut command, url);
     command
         .arg("-i")
@@ -813,7 +834,10 @@ pub async fn describe_all(
 // Recording
 // ---------------------------------------------------------------------------
 
-fn apply_headers(command: &mut Command, headers: &Headers) {
+fn apply_headers(command: &mut Command, url: &str, headers: &Headers) {
+    if let Some(cookies) = headers.scoped_cookies(url) {
+        command.arg("-cookies").arg(cookies);
+    }
     if let Some(field) = headers.as_field() {
         command.arg("-headers").arg(field);
     }
@@ -1664,7 +1688,7 @@ async fn run_part(
     // how it is asked to stop. It is not attached to a terminal, so there is
     // nothing for it to steal.
     command.arg("-hide_banner").arg("-loglevel").arg("error");
-    apply_headers(&mut command, headers);
+    apply_headers(&mut command, url, headers);
     apply_reconnect(&mut command);
     apply_hls_tolerance(&mut command, url);
     // Fill in a timestamp a broadcast left out, and drop a frame that arrived
@@ -2105,7 +2129,7 @@ mod tests {
         // The request the player made, so the manifest is not refused.
         assert_eq!(
             job.headers.as_field().as_deref(),
-            Some("Referer: https://live.example/watch\r\nCookie: session=abc\r\n")
+            Some("Referer: https://live.example/watch\r\n")
         );
 
         // A bare address typed into the window carries none of that.
@@ -2201,7 +2225,13 @@ mod tests {
         };
         assert_eq!(
             headers.as_field().as_deref(),
-            Some("Referer: https://example.com/watch\r\nCookie: session=abc\r\n")
+            Some("Referer: https://example.com/watch\r\n")
+        );
+        assert_eq!(
+            headers
+                .scoped_cookies("https://example.com/stream.mpd")
+                .as_deref(),
+            Some("session=abc; path=/; domain=example.com; Secure")
         );
         assert_eq!(headers.agent().as_deref(), Some("Mozilla/5.0"));
         assert_eq!(Headers::default().as_field(), None);
