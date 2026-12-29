@@ -272,7 +272,8 @@ impl Backend {
         let proxy = self
             .proxies
             .resolve_for("checksum", crate::network::Engine::Http)
-            .unwrap_or(None);
+            .inspect_err(|error| log::debug!("no checksum lookup: {error:#}"))
+            .ok()?;
         let client = match self.proxies.client(proxy.as_ref()) {
             Ok(client) => client,
             Err(error) => {

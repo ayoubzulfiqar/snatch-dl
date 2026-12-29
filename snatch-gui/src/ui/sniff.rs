@@ -216,9 +216,7 @@ pub fn present(ui: &Rc<Ui>, prefill: Option<String>, headers: crate::stream::Hea
                     .offload(async move {
                         // Sniffing is Snatch's own traffic, so it honours the
                         // proxy assigned to internal requests.
-                        let proxy = proxies
-                            .resolve_for("sniff", crate::network::Engine::Http)
-                            .unwrap_or(None);
+                        let proxy = proxies.resolve_for("sniff", crate::network::Engine::Http)?;
                         let client = proxies.client(proxy.as_ref())?;
                         // yt-dlp goes the same way as the page fetch; before
                         // this it read the page directly past the proxy.

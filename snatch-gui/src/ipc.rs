@@ -184,7 +184,7 @@ async fn accept_request(
         }
 
         log::info!("trying what the page loaded for {name}");
-        let probe = stream_listing(&request, backend.proxies.as_ref()).await;
+        let probe = stream_listing(&request, backend.proxies.as_ref()).await?;
         if !probe.formats.is_empty() {
             log::info!(
                 "found {} playable address(es) on {name}",
@@ -479,18 +479,13 @@ fn broadcast_listing(resolved: crate::streamlink::Resolved) -> crate::ytdlp::Med
 async fn stream_listing(
     request: &DownloadRequest,
     proxies: &crate::network::ProxyManager,
-) -> crate::ytdlp::MediaProbe {
+) -> Result<crate::ytdlp::MediaProbe> {
     use crate::ytdlp::FormatSource;
 
-    // The proxy a recording of any of these would use. One ffmpeg cannot
-    // speak is logged and the probes go without; the rows are still offered.
-    let proxy_url = match proxies.resolve_for("stream-probe", crate::network::Engine::Ffmpeg) {
-        Ok(proxy) => proxy.map(|proxy| proxy.url()),
-        Err(error) => {
-            log::info!("probing without a proxy: {error:#}");
-            None
-        }
-    };
+    let proxy_url = proxies
+        .resolve_for("stream-probe", crate::network::Engine::Ffmpeg)
+        .context("format discovery cannot use the configured proxy")?
+        .map(|proxy| proxy.url());
 
     // Nothing was watched loading. The address itself is still worth opening:
     // plenty of pages yt-dlp has never heard of *are* the media -- a bare
@@ -658,12 +653,12 @@ async fn stream_listing(
         true
     });
 
-    crate::ytdlp::MediaProbe {
+    Ok(crate::ytdlp::MediaProbe {
         title: request.filename.clone(),
         duration: None,
         live,
         formats: rows,
-    }
+    })
 }
 
 #[cfg(test)]
@@ -745,7 +740,7 @@ mod fallback_tests {
             )
         };
 
-        let probe = stream_listing(&request, &test_proxies()).await;
+        let probe = stream_listing(&request, &test_proxies()).await.unwrap();
         assert_eq!(
             probe.formats.len(),
             1,
@@ -797,7 +792,7 @@ mod fallback_tests {
             streams: streams.clone(),
             ..crate::types::DownloadRequest::from_url("https://feed.example/".to_owned())
         };
-        let probe = stream_listing(&request, &test_proxies()).await;
+        let probe = stream_listing(&request, &test_proxies()).await.unwrap();
         assert_eq!(probe.formats.len(), 1, "{:?}", probe.formats);
         assert_eq!(
             probe.formats[0].url.as_deref(),
@@ -959,7 +954,7 @@ mod fallback_tests {
         let request = DownloadRequest::from_url(format!("http://127.0.0.1:{port}/clip.mp4"));
         assert!(request.streams.is_empty() && request.files.is_empty());
 
-        let probe = stream_listing(&request, &test_proxies()).await;
+        let probe = stream_listing(&request, &test_proxies()).await.unwrap();
         assert_eq!(probe.formats.len(), 1, "{:?}", probe.formats);
         let row = &probe.formats[0];
         // Fetched by the downloader, not recorded: it is a finished file.
