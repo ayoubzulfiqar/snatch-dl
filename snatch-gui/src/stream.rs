@@ -1086,25 +1086,6 @@ fn sanitize(value: &str) -> String {
         .collect()
 }
 
-/// A path that does not exist yet, so a second recording never overwrites the
-/// first. ffmpeg is run with `-y`, which would otherwise do exactly that.
-pub fn unique_path(directory: &Path, name: &str, extension: &str) -> PathBuf {
-    let first = directory.join(format!("{name}.{extension}"));
-    if !first.exists() {
-        return first;
-    }
-    for index in 2..1000 {
-        let candidate = directory.join(format!("{name} ({index}).{extension}"));
-        if !candidate.exists() {
-            return candidate;
-        }
-    }
-    directory.join(format!(
-        "{name} ({}).{extension}",
-        crate::settings::now_unix()
-    ))
-}
-
 /// Record `url` until it ends, or until `stop` fires.
 ///
 /// `stop` is the graceful path and the one a live recording normally takes:
@@ -1305,12 +1286,8 @@ pub async fn record(
     } else {
         info.container()
     };
-    // Chosen up front so every part of one recording shares a stem, even if
-    // another recording of the same programme is running beside it.
-    let stem = unique_path(directory.as_path(), &name, extension)
-        .file_stem()
-        .map(|stem| stem.to_string_lossy().into_owned())
-        .unwrap_or_else(|| name.clone());
+    let staging = crate::output::stage(directory)?;
+    let final_path = directory.join(format!("{name}.{extension}"));
 
     let mut parts: Vec<PathBuf> = Vec::new();
     let mut progress = VideoProgress::default();
@@ -1337,14 +1314,9 @@ pub async fn record(
         };
 
         let seek = resume_seek(&info, *skip, recorded);
-        // The job id keeps two recordings that chose the same stem apart:
-        // nothing exists under the final name until the join, so a second
-        // recording of the same programme -- a batch of channels on one
-        // host, say -- would otherwise append to the same part file.
-        let part = directory.join(format!(
-            "{stem}.job{job_id}.part{}.{extension}",
-            parts.len() + 1
-        ));
+        let part = staging
+            .path()
+            .join(format!("part-{}.{extension}", parts.len() + 1));
         let outcome = run_part(
             job_id,
             url,
@@ -1522,12 +1494,17 @@ pub async fn record(
         }
     }
 
-    // Asked for again now rather than reused from the start: a recording can
-    // run for hours, and `std::fs::rename` replaces whatever it lands on
-    // without a word. Another job finishing on that name in the meantime must
-    // not have its file quietly overwritten.
-    let final_path = unique_path(directory.as_path(), &stem, extension);
-    let output = join_parts(job_id, parts, &final_path, events).await?;
+    let output = match join_parts(job_id, &parts, &final_path, staging.path(), events).await {
+        Ok(output) => output,
+        Err(error) if !usable(&parts).is_empty() => {
+            let recovery = staging.keep();
+            return Err(error.context(format!(
+                "recorded parts were kept in {}",
+                recovery.display()
+            )));
+        }
+        Err(error) => return Err(error),
+    };
     if cut_short {
         // The file is kept and named, and the job is a failure: a signed
         // address that expired halfway used to be reported as "Saved", and
@@ -1556,30 +1533,15 @@ fn usable(parts: &[PathBuf]) -> Vec<PathBuf> {
 /// Put the parts together, or hand back the only one there was.
 async fn join_parts(
     job_id: i64,
-    parts: Vec<PathBuf>,
+    parts: &[PathBuf],
     final_path: &Path,
+    staging: &Path,
     events: &mpsc::Sender<VideoEvent>,
 ) -> Result<PathBuf> {
-    let kept = usable(&parts);
-    // An empty stretch is not a recording, and leaving it in the directory
-    // only puzzles whoever finds it.
-    for part in &parts {
-        if !kept.contains(part) {
-            let _ = std::fs::remove_file(part);
-        }
-    }
-    match kept.len() {
-        0 => bail!("the recording produced no file"),
-        // Never paused: a rename is the whole job.
-        1 => {
-            std::fs::rename(&kept[0], final_path).with_context(|| {
-                format!(
-                    "could not move {} into place",
-                    kept[0].file_name().unwrap_or_default().to_string_lossy()
-                )
-            })?;
-            Ok(final_path.to_owned())
-        }
+    let kept = usable(parts);
+    match kept.as_slice() {
+        [] => bail!("the recording produced no file"),
+        [part] => crate::output::publish(part, final_path),
         _ => {
             let _ = events
                 .send(VideoEvent::Title {
@@ -1587,29 +1549,9 @@ async fn join_parts(
                     title: format!("Joining {} parts", kept.len()),
                 })
                 .await;
-            match concatenate(&kept, final_path).await {
-                Ok(()) => {
-                    // Only once the joined file exists: a failed join that had
-                    // already deleted its inputs would lose the recording.
-                    for part in &kept {
-                        if let Err(error) = std::fs::remove_file(part) {
-                            log::warn!("could not remove {}: {error}", part.display());
-                        }
-                    }
-                    Ok(final_path.to_owned())
-                }
-                Err(error) => {
-                    // The parts are each watchable on their own, so say where
-                    // they are rather than pretending nothing was recorded.
-                    log::warn!("stream job {job_id} could not be joined: {error:#}");
-                    bail!(
-                        "the {} parts were recorded but could not be joined ({error:#}); \
-                         they are beside each other in {}",
-                        kept.len(),
-                        final_path.parent().unwrap_or(final_path).display()
-                    )
-                }
-            }
+            let joined = staging.join(final_path.file_name().context("recording has no name")?);
+            concatenate(&kept, &joined).await?;
+            crate::output::publish(&joined, final_path)
         }
     }
 }
@@ -2354,28 +2296,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    #[test]
-    fn a_second_recording_never_overwrites_the_first() {
-        let dir = std::env::temp_dir().join(format!("snatch-stream-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).expect("temp dir");
-        let first = unique_path(&dir, "show", "mkv");
-        assert_eq!(first.file_name().and_then(|n| n.to_str()), Some("show.mkv"));
-        std::fs::write(&first, b"x").expect("write");
-        let second = unique_path(&dir, "show", "mkv");
-        assert_eq!(
-            second.file_name().and_then(|n| n.to_str()),
-            Some("show (2).mkv")
-        );
-        std::fs::remove_dir_all(&dir).ok();
-    }
-}
-
-#[cfg(test)]
-mod stop_tests {
-    use super::*;
-
-    /// An open-ended live recording that stops arriving is picked up again
-    /// -- the three-hour event that used to end as forty minutes.
     #[test]
     fn a_broadcast_that_stops_arriving_is_picked_up_again() {
         // It had been recording happily, then the stream dropped.

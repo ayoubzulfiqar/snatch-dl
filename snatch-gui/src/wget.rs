@@ -230,10 +230,6 @@ pub enum WgetEvent {
 pub struct WgetEngine {
     download_dir: PathBuf,
     jobs: Mutex<HashMap<i64, JoinHandle<()>>>,
-    /// The file each running job is writing, so a cancel can remove it.
-    /// Aborting the task alone killed wget and left the partial file looking
-    /// like a finished download.
-    partials: Mutex<HashMap<i64, PathBuf>>,
     next_id: std::sync::atomic::AtomicI64,
 }
 
@@ -242,7 +238,6 @@ impl WgetEngine {
         Arc::new(Self {
             download_dir,
             jobs: Mutex::new(HashMap::new()),
-            partials: Mutex::new(HashMap::new()),
             next_id: std::sync::atomic::AtomicI64::new(1),
         })
     }
@@ -260,25 +255,12 @@ impl WgetEngine {
             .count()
     }
 
-    fn partials(&self) -> std::sync::MutexGuard<'_, HashMap<i64, PathBuf>> {
-        self.partials
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-    }
-
     /// Abort a job. `kill_on_drop` turns the abort into a killed subprocess,
     /// and whatever it had written so far is removed with it.
     pub fn cancel(&self, job_id: i64) {
         if let Some(task) = self.jobs().remove(&job_id) {
             task.abort();
             log::info!("cancelled wget job {job_id}");
-        }
-        if let Some(partial) = self.partials().remove(&job_id) {
-            match std::fs::remove_file(&partial) {
-                Ok(()) => log::info!("removed the partial file {}", partial.display()),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => log::warn!("could not remove {}: {error}", partial.display()),
-            }
         }
     }
 
@@ -291,41 +273,19 @@ impl WgetEngine {
         events: mpsc::Sender<WgetEvent>,
     ) -> Result<i64> {
         request.validate()?;
-        let expected = requested_checksum(&request);
         let job_id = self
             .next_id
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 
         let engine = Arc::clone(self);
+        let mut jobs = self.jobs();
         let task = tokio::spawn(async move {
             match engine
                 .run(job_id, &request, &settings, proxies.as_ref(), &events)
                 .await
             {
                 Ok(path) => {
-                    // wget has no equivalent of aria2's --checksum, so the
-                    // file is hashed here instead. A mismatch is a failure,
-                    // not a warning: the point of asking for a digest is that
-                    // the wrong bytes are worse than no bytes.
-                    let verified = match &expected {
-                        Some(expected) => crate::checksum::verify_file(&path, expected).await,
-                        None => Ok(()),
-                    };
-                    match verified {
-                        Ok(()) => {
-                            let _ = events.send(WgetEvent::Finished { job_id, path }).await;
-                        }
-                        Err(error) => {
-                            log::warn!("wget job {job_id} failed verification: {error:#}");
-                            let _ = std::fs::remove_file(&path);
-                            let _ = events
-                                .send(WgetEvent::Failed {
-                                    job_id,
-                                    error: format!("{error:#}"),
-                                })
-                                .await;
-                        }
-                    }
+                    let _ = events.send(WgetEvent::Finished { job_id, path }).await;
                 }
                 Err(error) => {
                     log::warn!("wget job {job_id} failed: {error:#}");
@@ -338,10 +298,9 @@ impl WgetEngine {
                 }
             }
             engine.jobs().remove(&job_id);
-            engine.partials().remove(&job_id);
         });
 
-        self.jobs().insert(job_id, task);
+        jobs.insert(job_id, task);
         Ok(job_id)
     }
 
@@ -381,8 +340,8 @@ impl WgetEngine {
             }
         }
 
-        let target = unique_path(&self.download_dir, &name);
-        self.partials().insert(job_id, target.clone());
+        let staging = crate::output::stage(&self.download_dir)?;
+        let target = staging.path().join("download");
 
         // wget cannot report a total for a file it has not started, and the
         // on-disk size means nothing without one, so ask the server first.
@@ -580,20 +539,16 @@ impl WgetEngine {
                     .unwrap_or_else(|poison| poison.into_inner());
                 held.join("; ")
             };
-            // A partial file left behind looks like a finished download.
-            if let Err(error) = tokio::fs::remove_file(&target).await
-                && error.kind() != std::io::ErrorKind::NotFound
-            {
-                log::warn!("could not clean up {}: {error}", target.display());
-            }
             if detail.is_empty() {
                 bail!("wget exited with {code}");
             }
             bail!("wget exited with {code}: {detail}");
         }
 
-        self.partials().remove(&job_id);
-        Ok(target)
+        if let Some(expected) = requested_checksum(request) {
+            crate::checksum::verify_file(&target, &expected).await?;
+        }
+        crate::output::publish(&target, &self.download_dir.join(name))
     }
 }
 
@@ -625,72 +580,9 @@ fn sanitise_header(value: &str) -> String {
     value.chars().filter(|c| !c.is_control()).collect()
 }
 
-/// Pick a name that does not overwrite an existing file.
-///
-/// aria2 does this itself with `--auto-file-renaming`; wget would happily
-/// clobber, so Snatch has to.
-fn unique_path(directory: &Path, name: &str) -> PathBuf {
-    let candidate = directory.join(name);
-    if !candidate.exists() {
-        return candidate;
-    }
-
-    let (stem, extension) = match name.rsplit_once('.') {
-        // A leading dot is part of the name, not an extension separator.
-        Some((stem, extension)) if !stem.is_empty() => (stem, Some(extension)),
-        _ => (name, None),
-    };
-
-    for index in 1..10_000 {
-        let attempt = match extension {
-            Some(extension) => format!("{stem}.{index}.{extension}"),
-            None => format!("{stem}.{index}"),
-        };
-        let candidate = directory.join(attempt);
-        if !candidate.exists() {
-            return candidate;
-        }
-    }
-    // Astronomically unlikely; overwriting is still better than failing.
-    candidate
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn unique_path_leaves_a_free_name_alone() {
-        let directory = std::env::temp_dir().join("snatch-wget-unique-free");
-        let _ = std::fs::remove_dir_all(&directory);
-        std::fs::create_dir_all(&directory).expect("scratch");
-        assert_eq!(
-            unique_path(&directory, "video.mkv"),
-            directory.join("video.mkv")
-        );
-        let _ = std::fs::remove_dir_all(&directory);
-    }
-
-    #[test]
-    fn unique_path_never_clobbers() {
-        let directory = std::env::temp_dir().join("snatch-wget-unique-taken");
-        let _ = std::fs::remove_dir_all(&directory);
-        std::fs::create_dir_all(&directory).expect("scratch");
-        std::fs::write(directory.join("video.mkv"), b"a").expect("write");
-        std::fs::write(directory.join("video.1.mkv"), b"a").expect("write");
-
-        // wget has no --auto-file-renaming, so this is what stops it
-        // overwriting a file the user already has.
-        assert_eq!(
-            unique_path(&directory, "video.mkv"),
-            directory.join("video.2.mkv")
-        );
-
-        // A dotfile has no extension to split on.
-        std::fs::write(directory.join(".env"), b"a").expect("write");
-        assert_eq!(unique_path(&directory, ".env"), directory.join(".env.1"));
-        let _ = std::fs::remove_dir_all(&directory);
-    }
 
     #[test]
     fn header_values_cannot_carry_a_line_break() {

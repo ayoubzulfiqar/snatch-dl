@@ -25,7 +25,7 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
-use anyhow::Context;
+use anyhow::{Context, bail};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::mpsc;
@@ -63,14 +63,14 @@ pub struct Archive {
 }
 
 impl Archive {
-    /// Where the contents will be written.
-    pub fn destination(&self) -> PathBuf {
+    /// Atomically reserve an empty extraction directory.
+    fn reserve_destination(&self) -> anyhow::Result<PathBuf> {
         let parent = self
             .first
             .parent()
             .map(Path::to_path_buf)
             .unwrap_or_default();
-        unique_dir(&parent, &self.stem)
+        reserve_dir(&parent, &self.stem)
     }
 }
 
@@ -282,24 +282,28 @@ fn strip_known_suffix(name: &str) -> String {
     name.to_owned()
 }
 
-/// A directory name inside `parent` that is not taken yet.
-fn unique_dir(parent: &Path, stem: &str) -> PathBuf {
+fn reserve_dir(parent: &Path, stem: &str) -> anyhow::Result<PathBuf> {
     let stem = if stem.trim().is_empty() {
         "extracted"
     } else {
         stem
     };
-    let first = parent.join(stem);
-    if !first.exists() {
-        return first;
-    }
-    for suffix in 1..1000 {
-        let candidate = parent.join(format!("{stem}.{suffix}"));
-        if !candidate.exists() {
-            return candidate;
+    for suffix in 0..1000 {
+        let candidate = if suffix == 0 {
+            parent.join(stem)
+        } else {
+            parent.join(format!("{stem}.{suffix}"))
+        };
+        match std::fs::create_dir(&candidate) {
+            Ok(()) => return Ok(candidate),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => {
+                return Err(error)
+                    .with_context(|| format!("could not create {}", candidate.display()));
+            }
         }
     }
-    first
+    bail!("could not reserve an extraction directory for {stem}")
 }
 
 /// What the extractor reports back.
@@ -467,10 +471,7 @@ impl ArchiveQueue {
             ))
         })?;
 
-        let destination = job.archive.destination();
-        std::fs::create_dir_all(&destination)
-            .with_context(|| format!("could not create {}", destination.display()))
-            .map_err(Failure::Fatal)?;
+        let destination = job.archive.reserve_destination().map_err(Failure::Fatal)?;
 
         let mut command = Command::new(tool);
         if tool == "unar" {
@@ -832,10 +833,14 @@ mod tests {
         let directory = scratch("destination");
         let path = touch(&directory, "release.zip");
         let archive = identify(&path).expect("recognised");
-        assert_eq!(archive.destination(), directory.join("release"));
-
-        std::fs::create_dir_all(directory.join("release")).expect("mkdir");
-        assert_eq!(archive.destination(), directory.join("release.1"));
+        assert_eq!(
+            archive.reserve_destination().unwrap(),
+            directory.join("release")
+        );
+        assert_eq!(
+            archive.reserve_destination().unwrap(),
+            directory.join("release.1")
+        );
 
         let _ = std::fs::remove_dir_all(&directory);
     }

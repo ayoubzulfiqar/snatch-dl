@@ -27,6 +27,7 @@ mod gallery;
 mod ipc;
 mod mirror;
 mod network;
+mod output;
 mod paths;
 mod processor;
 mod settings;

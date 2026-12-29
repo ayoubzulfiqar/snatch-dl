@@ -624,7 +624,9 @@ impl SavePlan {
     pub async fn mux(&self, dest: &Path, stem: &str) -> Result<PathBuf> {
         std::fs::create_dir_all(dest)
             .with_context(|| format!("could not create {}", dest.display()))?;
-        let output = crate::stream::unique_path(dest, stem, self.container);
+        let staging = crate::output::stage(dest)?;
+        let preferred = dest.join(format!("{stem}.{}", self.container));
+        let output = staging.path().join(format!("capture.{}", self.container));
 
         let binary = crate::stream::ffmpeg_binary();
         let mut command = Command::new(&binary);
@@ -670,7 +672,7 @@ impl SavePlan {
                 .unwrap_or("ffmpeg gave no reason");
             bail!("could not mux the capture: {reason}");
         }
-        Ok(output)
+        crate::output::publish(&output, &preferred)
     }
 }
 
@@ -694,15 +696,15 @@ impl SavePlan {
             } else {
                 "webm"
             };
-            let target =
-                crate::stream::unique_path(dest, &format!("{name}.track-{}", index + 1), extension);
-            let moved = match std::fs::rename(input, &target) {
-                Ok(()) => Ok(()),
-                // Across filesystems a rename cannot work; copying can.
-                Err(_) => std::fs::copy(input, &target).map(drop),
-            };
+            let target = dest.join(format!("{name}.track-{}.{extension}", index + 1));
+            let moved = (|| {
+                let staging = crate::output::stage(dest)?;
+                let staged = staging.path().join("track");
+                std::fs::copy(input, &staged)?;
+                crate::output::publish(&staged, &target)
+            })();
             match moved {
-                Ok(()) => kept.push(target),
+                Ok(path) => kept.push(path),
                 Err(error) => log::warn!("could not keep {}: {error}", input.display()),
             }
         }

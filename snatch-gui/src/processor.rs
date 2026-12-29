@@ -399,10 +399,18 @@ pub async fn execute_ffmpeg_job(
     if !job.overwrite && job.output.exists() {
         bail!("{} already exists", job.output.display());
     }
-    if let Some(parent) = job.output.parent() {
-        std::fs::create_dir_all(parent)
-            .with_context(|| format!("could not create {}", parent.display()))?;
-    }
+    let directory = job
+        .output
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(directory)
+        .with_context(|| format!("could not create {}", directory.display()))?;
+    let staging = crate::output::stage(directory)?;
+    let mut staged_job = job.clone();
+    staged_job.output = staging
+        .path()
+        .join(job.output.file_name().context("output has no filename")?);
 
     // A trim's own bounds are more accurate than the source duration.
     let total = match &job.action {
@@ -422,7 +430,7 @@ pub async fn execute_ffmpeg_job(
 
     let binary = ffmpeg_binary();
     let mut child = match Command::new(&binary)
-        .args(build_args(job))
+        .args(build_args(&staged_job))
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -507,13 +515,6 @@ pub async fn execute_ffmpeg_job(
             .code()
             .map(|code| code.to_string())
             .unwrap_or_else(|| "a signal".to_owned());
-        // A partial output file is worse than none: a half-written MP4 looks
-        // like a real result to the user and to the file manager.
-        if let Err(error) = tokio::fs::remove_file(&job.output).await
-            && error.kind() != std::io::ErrorKind::NotFound
-        {
-            log::warn!("could not clean up {}: {error}", job.output.display());
-        }
         let detail = if diagnostics.is_empty() {
             String::new()
         } else {
@@ -521,6 +522,13 @@ pub async fn execute_ffmpeg_job(
         };
         bail!("ffmpeg exited with {code}{detail}");
     }
+
+    let publication = if job.overwrite {
+        std::fs::rename(&staged_job.output, &job.output)
+    } else {
+        crate::output::rename_noreplace(&staged_job.output, &job.output)
+    };
+    publication.with_context(|| format!("could not publish {}", job.output.display()))?;
 
     let _ = events
         .send(MediaEvent::Finished {
