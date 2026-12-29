@@ -347,15 +347,9 @@ impl Backend {
         let _admission = self.admission.lock().await;
         self.ensure_accepting()?;
         let now = crate::settings::now_unix();
-        let minute = local_minute();
+        let minute = crate::settings::local_minute();
         let start = request.start_at.filter(|at| *at > now);
         if settings.download.engine == crate::settings::HttpEngine::Wget {
-            if !settings.schedule.allows(minute)
-                && let Some(opening) = crate::settings::parse_hhmm(&settings.schedule.start)
-            {
-                let next = crate::settings::next_occurrence(now, minute, opening);
-                request.start_at = Some(start.map_or(next, |time| time.max(next)));
-            }
             return self
                 .wget
                 .start(
@@ -387,7 +381,11 @@ impl Backend {
         let _admission = self.admission.lock().await;
         let now = crate::settings::now_unix();
         let rows = self.db.scheduled_starts().await?;
-        if !self.settings().schedule.allows(local_minute()) {
+        if !self
+            .settings()
+            .schedule
+            .allows(crate::settings::local_minute())
+        {
             let downloads = self.aria2.snapshot().await?;
             for job in downloads
                 .into_iter()
@@ -461,10 +459,4 @@ impl Backend {
             .clone()
             .context("the BitTorrent session is not running")
     }
-}
-
-fn local_minute() -> u32 {
-    crate::gtk::glib::DateTime::now_local()
-        .map(|now| (now.hour() * 60 + now.minute()) as u32)
-        .unwrap_or_default()
 }

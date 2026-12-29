@@ -321,6 +321,12 @@ impl ScheduleSettings {
     }
 }
 
+pub(crate) fn local_minute() -> u32 {
+    crate::gtk::glib::DateTime::now_local()
+        .map(|now| (now.hour() * 60 + now.minute()) as u32)
+        .unwrap_or_default()
+}
+
 /// Seconds since the Unix epoch.
 pub fn now_unix() -> i64 {
     std::time::SystemTime::now()

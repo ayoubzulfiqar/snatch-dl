@@ -201,7 +201,7 @@ fn run() -> Result<glib::ExitCode> {
 
     let gallery_engine = gallery::GalleryEngine::new(database.clone());
     let video_engine = ytdlp::VideoEngine::new(database.clone());
-    let wget_engine = wget::WgetEngine::new(download_dir.clone());
+    let wget_engine = wget::WgetEngine::new(download_dir.clone(), settings.clone());
     let media_queue = processor::MediaQueue::new(database.clone(), media_tx);
     let archive_queue = archive::ArchiveQueue::new(archive_tx);
     let mirror_engine = mirror::MirrorEngine::new(download_dir.clone());

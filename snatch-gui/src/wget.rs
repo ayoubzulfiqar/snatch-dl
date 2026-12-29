@@ -19,7 +19,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
@@ -29,7 +29,7 @@ use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
 use crate::network::{Engine, ProxyManager};
-use crate::settings::Settings;
+use crate::settings::{Settings, local_minute, next_occurrence, now_unix, parse_hhmm};
 use crate::types::DownloadRequest;
 
 /// How often the on-disk size is sampled.
@@ -229,14 +229,16 @@ pub enum WgetEvent {
 /// Runs and tracks wget downloads.
 pub struct WgetEngine {
     download_dir: PathBuf,
+    settings: Arc<RwLock<Settings>>,
     jobs: Mutex<HashMap<i64, JoinHandle<()>>>,
     next_id: std::sync::atomic::AtomicI64,
 }
 
 impl WgetEngine {
-    pub fn new(download_dir: PathBuf) -> Arc<Self> {
+    pub fn new(download_dir: PathBuf, settings: Arc<RwLock<Settings>>) -> Arc<Self> {
         Arc::new(Self {
             download_dir,
+            settings,
             jobs: Mutex::new(HashMap::new()),
             next_id: std::sync::atomic::AtomicI64::new(1),
         })
@@ -310,6 +312,48 @@ impl WgetEngine {
         Ok(job_id)
     }
 
+    fn window_opens_at(&self, now: i64) -> Option<i64> {
+        let schedule = &self
+            .settings
+            .read()
+            .unwrap_or_else(|error| error.into_inner())
+            .schedule;
+        let minute = local_minute();
+        if schedule.allows(minute) {
+            return None;
+        }
+        parse_hhmm(&schedule.start)
+            .map(|opening| next_occurrence(now - now.rem_euclid(60), minute, opening))
+    }
+
+    async fn wait_for_window(
+        &self,
+        job_id: i64,
+        name: &str,
+        start_at: Option<i64>,
+        events: &mpsc::Sender<WgetEvent>,
+    ) {
+        let mut reported = None;
+        loop {
+            let now = now_unix();
+            let opens_at = self.window_opens_at(now).max(start_at);
+            let Some(start_at) = opens_at.filter(|time| *time > now) else {
+                return;
+            };
+            if reported != Some(start_at) {
+                let _ = events
+                    .send(WgetEvent::Waiting {
+                        job_id,
+                        name: name.to_owned(),
+                        start_at,
+                    })
+                    .await;
+                reported = Some(start_at);
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+    }
+
     async fn run(
         &self,
         job_id: i64,
@@ -329,22 +373,8 @@ impl WgetEngine {
             .sanitized_filename()
             .or_else(|| crate::types::name_from_url(&request.url))
             .unwrap_or_else(|| "download".to_owned());
-        // "Start later": wget has no paused queue to hold a download in, so
-        // the job itself waits, in view, until the time arrives. Before this
-        // the time was ignored and the download began at once.
-        if let Some(start_at) = request.start_at {
-            let now = crate::settings::now_unix();
-            if start_at > now {
-                let _ = events
-                    .send(WgetEvent::Waiting {
-                        job_id,
-                        name: name.clone(),
-                        start_at,
-                    })
-                    .await;
-                tokio::time::sleep(Duration::from_secs((start_at - now) as u64)).await;
-            }
-        }
+        self.wait_for_window(job_id, &name, request.start_at, events)
+            .await;
 
         let staging = crate::output::stage(&self.download_dir)?;
         let target = staging.path().join("download");
@@ -359,14 +389,6 @@ impl WgetEngine {
             .resolve_for(&task_key, Engine::Wget)
             .context("the download cannot use the configured proxy")?;
         let total = head_length(&request.url, proxies, proxy.as_ref()).await;
-
-        let _ = events
-            .send(WgetEvent::Started {
-                job_id,
-                name: name.clone(),
-                total,
-            })
-            .await;
 
         let mut command = Command::new(wget_binary());
         command
@@ -479,6 +501,18 @@ impl WgetEngine {
             .stderr(Stdio::piped())
             .kill_on_drop(true);
 
+        let _ = events
+            .send(WgetEvent::Started {
+                job_id,
+                name: name.clone(),
+                total,
+            })
+            .await;
+
+        // The size probe or process preparation can straddle the closing minute.
+        self.wait_for_window(job_id, &name, request.start_at, events)
+            .await;
+
         let mut child = match command.spawn() {
             Ok(child) => child,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -508,13 +542,20 @@ impl WgetEngine {
         let mut ticker = tokio::time::interval(POLL);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut last = (Instant::now(), 0u64);
+        let mut paused = false;
 
         let status = loop {
             tokio::select! {
+                biased;
                 finished = child.wait() => {
                     break finished.context("could not wait for wget to exit")?;
                 }
                 _ = ticker.tick() => {
+                    let should_pause = self.window_opens_at(now_unix()).is_some();
+                    if paused != should_pause {
+                        set_transfer_paused(&child, should_pause)?;
+                        paused = should_pause;
+                    }
                     let downloaded = tokio::fs::metadata(&target)
                         .await
                         .map(|meta| meta.len())
@@ -528,8 +569,7 @@ impl WgetEngine {
                     };
                     last = (now, downloaded);
                     let _ = events
-                        .send(WgetEvent::Progress { job_id, downloaded, total, bytes_per_second: speed })
-                        .await;
+                        .try_send(WgetEvent::Progress { job_id, downloaded, total, bytes_per_second: speed });
                 }
             }
         };
@@ -556,6 +596,23 @@ impl WgetEngine {
         }
         crate::output::publish(&target, &self.download_dir.join(name))
     }
+}
+
+fn set_transfer_paused(child: &tokio::process::Child, paused: bool) -> Result<()> {
+    let Some(pid) = child.id() else {
+        return Ok(());
+    };
+    let pid = libc::pid_t::try_from(pid).context("invalid wget process ID")?;
+    let signal = if paused { libc::SIGSTOP } else { libc::SIGCONT };
+    // SAFETY: the child is still owned here and cannot be reaped by another
+    // task. A positive PID targets only this Wget process and its threads.
+    if unsafe { libc::kill(pid, signal) } == -1 {
+        let error = std::io::Error::last_os_error();
+        if error.raw_os_error() != Some(libc::ESRCH) {
+            return Err(error).context("could not apply the download window to wget");
+        }
+    }
+    Ok(())
 }
 
 /// Ask the server how big the file is, so progress has a denominator.
@@ -588,6 +645,39 @@ fn sanitise_header(value: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+
+    #[tokio::test]
+    async fn closing_and_opening_the_window_stops_and_continues_a_child() {
+        async fn wait_for_state(pid: u32, stopped: bool) {
+            tokio::time::timeout(Duration::from_secs(2), async {
+                loop {
+                    let status = std::fs::read_to_string(format!("/proc/{pid}/status")).unwrap();
+                    let state = status
+                        .lines()
+                        .find_map(|line| line.strip_prefix("State:"))
+                        .and_then(|state| state.split_whitespace().next());
+                    if state.is_some_and(|state| (state == "T") == stopped) {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("the child reached the requested schedule state");
+        }
+
+        let mut child = Command::new("sleep")
+            .arg("10")
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let pid = child.id().unwrap();
+        set_transfer_paused(&child, true).unwrap();
+        wait_for_state(pid, true).await;
+        set_transfer_paused(&child, false).unwrap();
+        wait_for_state(pid, false).await;
+        child.kill().await.unwrap();
+    }
     use super::*;
 
     #[test]
