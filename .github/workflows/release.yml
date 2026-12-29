@@ -68,8 +68,11 @@ jobs:
 
       - name: Run release tests
         run: |
-          sudo apt-get install --no-install-recommends -y ffmpeg p7zip-full wget2
+          sudo apt-get install --no-install-recommends -y ffmpeg p7zip-full wget2 aria2 xvfb dbus-daemon
           cargo test --locked --workspace --release
+
+      - name: Verify native messaging and a local download in GTK
+        run: dbus-run-session -- python3 .github/scripts/desktop-smoke.py target/release
 
       - name: Build .deb
         run: cargo deb -p snatch-gui --no-build --output dist/
